@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+.env
+load_test_users.json
+.cursor/
+data/
+chat-gpt-clone/

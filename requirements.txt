@@ -1,0 +1,27 @@
+# --- Core API Web Server ---
+fastapi>=0.110.0
+uvicorn[standard]>=0.28.0
+pydantic>=2.6.0
+
+# --- State Graph Orchestration ---
+langgraph>=1.2.0
+langchain-core>=0.3.0
+
+
+# --- Local Vector Math & Embeddings ---
+sentence-transformers>=3.0.0
+langchain-huggingface>=1.2.0
+langchain-groq
+langchain-classic
+langchain-chroma>=0.1.2
+
+# --- Database & Systems Connectivity (High Scale Async Drivers) ---
+asyncpg>=0.29.0
+python-dotenv>=1.0.1
+psycopg[binary]>=3.1.0
+langgraph-checkpoint-postgres>=3.0.5
+slowapi
+supabase
+
+# --- Multimodal Context Protocol (Textbook Server) ---
+mcp>=1.0.0

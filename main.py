@@ -1,0 +1,217 @@
+import asyncio
+import sys
+import time
+from my_agent.agent import get_graph, get_checkpointer
+from fastapi import FastAPI, Depends, Request, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+from my_agent.config import settings, validate_mpesa_config
+from contextlib import asynccontextmanager
+from my_agent.database import get_pool, close_pool
+from my_agent.auth.router import router as auth_router
+from my_agent.threads.router import router as threads_router
+from my_agent.subscription.router import router as subscription_router
+from my_agent.auth.dependencies import get_active_session
+from my_agent.limiter import limiter
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from my_agent.threads.service import (
+    create_thread,
+    verify_thread_access,
+    save_message,
+    is_first_message,
+    update_thread_name,
+)
+from my_agent.subscription.mpesa_service import (
+    check_and_enforce_limit,
+    increment_question_count,
+)
+
+
+def log_stage(stage: str, start: float | None = None) -> float:
+    now = time.perf_counter()
+    if start is None:
+        print(f"⏳ {stage}")
+        return now
+    elapsed = now - start
+    print(f"⏳ {stage} ({elapsed:.2f}s)")
+    return now
+
+
+def log_event_loop_info() -> None:
+    policy = asyncio.get_event_loop_policy()
+    loop = None
+    try:
+        loop = asyncio.get_event_loop()
+    except RuntimeError:
+        pass
+    print("🔧 Event loop policy:", policy.__class__.__name__)
+    print("🔧 Active loop:", loop.__class__.__name__ if loop is not None else "None")
+    if sys.platform == "win32":
+        print("🔧 Windows selector policy enforced")
+
+
+class StudentRequest(BaseModel):
+    user_prompt: str
+    thread_id: str | None = None
+    mode: str
+    grade: str
+    subject: str
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    startup_start = log_stage("Starting app lifespan")
+
+    pool = await get_pool()
+    log_stage("Postgres pool opened", startup_start)
+
+    checkpointer = get_checkpointer(pool)
+    await checkpointer.setup()
+    log_stage("Checkpointer setup completed", startup_start)
+
+    app.state.graph = await get_graph(checkpointer)
+    log_stage("Graph compiled and loaded", startup_start)
+
+    print("✅ Postgres checkpointer and Graph ready")
+    validate_mpesa_config()
+    yield
+
+    await close_pool()
+    log_stage("Database pool closed", startup_start)
+    print("🗄️ Database pool closed")
+
+
+app = FastAPI(lifespan=lifespan)
+
+# Register slowapi limiter and its 429 handler
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(auth_router)
+app.include_router(threads_router)
+app.include_router(subscription_router)
+
+
+def get_graph_dependency(request: Request):
+    return request.app.state.graph
+
+
+@app.post("/api/v1/chat")
+async def execute_agent_turn(
+    request: StudentRequest,
+    graph=Depends(get_graph_dependency),
+    session: dict = Depends(get_active_session),
+):
+    user_id = session["user_id"]
+
+    try:
+        check_and_enforce_limit(user_id)
+    except ValueError as e:
+        if str(e) == "free_limit_reached":
+            raise HTTPException(
+                status_code=402,
+                detail="free_limit_reached",
+            )
+        raise
+
+    is_new_thread = request.thread_id is None
+
+    if is_new_thread:
+        import uuid
+        working_thread_id = str(uuid.uuid4())
+        first = True
+    else:
+        verify_thread_access(user_id, request.thread_id)
+        working_thread_id = request.thread_id
+        first = is_first_message(request.thread_id)
+
+    graph_inputs = {
+        "question": request.user_prompt,
+        "mode":     request.mode,
+        "grade":    request.grade,
+        "subject":  request.subject,
+    }
+
+    config = {"configurable": {"thread_id": working_thread_id}}
+    final_state = await graph.ainvoke(graph_inputs, config=config)
+
+    if "messages" in final_state and final_state["messages"]:
+        print("DEBUG: Last message content:", final_state["messages"][-1].content)
+
+    answer        = final_state.get("answer")
+    raw_payload   = final_state.get("image_payload")
+    image_payload = (
+        raw_payload.get("b64_string") if isinstance(raw_payload, dict) else raw_payload
+    )
+    mode          = final_state.get("mode")
+    intent        = final_state.get("intent")
+
+    if is_new_thread:
+        create_thread(user_id, name=request.user_prompt[:60], thread_id=working_thread_id)
+
+    if first:
+        update_thread_name(
+            thread_id=working_thread_id,
+            name=request.user_prompt[:60],
+            grade=request.grade,
+            subject=request.subject,
+            mode=request.mode,
+        )
+
+    save_message(
+        thread_id=working_thread_id,
+        user_id=user_id,
+        user_prompt=request.user_prompt,
+        answer=answer,
+        image_payload=image_payload,
+        mode=mode,
+        intent=intent,
+    )
+
+    increment_question_count(user_id)
+
+    return {
+        "thread_id":     working_thread_id,
+        "mode":          mode,
+        "intent":        intent,
+        "answer":        answer,
+        "image_payload": image_payload,
+    }
+
+
+async def serve() -> None:
+    import uvicorn
+    config = uvicorn.Config(
+        app,
+        host=settings.API_HOST,
+        port=settings.API_PORT,
+        reload=settings.API_RELOAD,
+        workers=settings.API_WORKERS if not settings.API_RELOAD else 1,
+        loop="asyncio",
+    )
+    server = uvicorn.Server(config)
+    await server.serve()
+
+
+if __name__ == "__main__":
+    if sys.platform == "win32":
+        selector_policy = asyncio.WindowsSelectorEventLoopPolicy()
+        asyncio.set_event_loop_policy(selector_policy)
+        loop = selector_policy.new_event_loop()
+        asyncio.set_event_loop(loop)
+        print("🔧 Forced WindowsSelectorEventLoopPolicy for startup")
+        log_event_loop_info()
+        loop.run_until_complete(serve())
+    else:
+        log_event_loop_info()
+        asyncio.run(serve())
