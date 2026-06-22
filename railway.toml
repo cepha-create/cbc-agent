@@ -1,10 +1,18 @@
 [build]
 builder = "nixpacks"
 
-[deploy]
+[[services]]
+name = "api"
 startCommand = "python main.py"
+
+[services.deploy]
 restartPolicyType = "on_failure"
 restartPolicyMaxRetries = 3
 
-[[volumes]]
-mountPath = "/app/data"
+[[services]]
+name = "mcp"
+startCommand = "python mcp_interface.py"
+
+[services.deploy]
+restartPolicyType = "on_failure"
+restartPolicyMaxRetries = 3
