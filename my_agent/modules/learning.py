@@ -2,16 +2,17 @@ from my_agent.utils.llm import llm_client
 from my_agent.utils.state import StudentState
 from langchain_core.output_parsers import JsonOutputParser, StrOutputParser
 from langgraph.graph import StateGraph, START, END
-from mcp.client.streamable_http import streamable_http_client
-from mcp import ClientSession
 from typing import Literal
-from my_agent.config import settings
 import json
 from my_agent.prompts import (
     LEARNING_CLASSIFY_PROMPT,
     GENERATE_ANSWER_PROMPT,
     CASUAL_HANDLER_PROMPT
 )
+from groq import RateLimitError
+from fastapi import HTTPException
+from my_agent.utils.tools import retrieve_textbook, get_textbook_img
+
 
 #--- LEARNING MODE NODES ---#
 async def learning_node(state: StudentState) -> dict:
@@ -29,24 +30,26 @@ async def learning_node(state: StudentState) -> dict:
         if history
         else "No prior conversation."
     )
-    
-    # 2. Run your classification chain
-    chain = LEARNING_CLASSIFY_PROMPT | llm_client | JsonOutputParser()
-    result = await chain.ainvoke({
-        "question": query,
-        "subject": subject,
-        "history_str": history_str
-    })
-    
 
-    # 3. Return ONLY the new updates. 
+    # 2. Run your classification chain
+    try:
+        chain = LEARNING_CLASSIFY_PROMPT | llm_client | JsonOutputParser()
+        result = await chain.ainvoke({
+            "question": query,
+            "subject": subject,
+            "history_str": history_str
+        })
+    except RateLimitError:
+        raise HTTPException(status_code=429, detail="Service busy, please try again in a moment")
+
+    # 3. Return ONLY the new updates.
     return {
         "intent": result.get("intent"),
         "level": result.get("level"),
         "need_retrieval": result.get("need_retrieval"),
         "need_decider": result.get("need_decider"),
-
     }
+
 
 async def casual_handler_node(state: StudentState) -> dict:
     # 1. Safely extract ONLY what this node cares about
@@ -61,12 +64,16 @@ async def casual_handler_node(state: StudentState) -> dict:
     )
 
     # 2. Build chain
-    chain = CASUAL_HANDLER_PROMPT | llm_client.bind(max_completion_tokens=150) | StrOutputParser()
-    answer = await chain.ainvoke({
-        "question": query,
-        "subject": subject,
-        "history": history_str
-    })
+    try:
+        chain = CASUAL_HANDLER_PROMPT | llm_client.bind(max_completion_tokens=150) | StrOutputParser()
+        answer = await chain.ainvoke({
+            "question": query,
+            "subject": subject,
+            "history": history_str
+        })
+    except RateLimitError:
+        raise HTTPException(status_code=429, detail="Service busy, please try again in a moment")
+
     answer = str(answer) if answer is not None else ""
 
     # Return updated state immutably
@@ -78,72 +85,44 @@ async def casual_handler_node(state: StudentState) -> dict:
         ]
     }
 
+
 async def retrieval_node(state: StudentState) -> dict:
     # 1. Safely extract ONLY what this node cares about
     grade = state.grade.lower().replace(" ", "")
     subject = state.subject.lower()
     query = state.question
-    documents_list=[]
 
-    # 2. Open the modern Streamable HTTP connection
-    async with streamable_http_client(settings.MCP_URL) as (read, write, _):
-        async with ClientSession(read, write) as session:
-            # Initialize the session handshake
-            await session.initialize()
+    # 2. Call tools directly — no MCP hop needed
+    documents_list = await retrieve_textbook(query, subject, grade)
 
-            # --- STRICT SEARCH --- #
-            strict_response = await session.call_tool(
-                name="retrieve_text", 
-                arguments={"query": query, "subject": subject, "grade": grade}
-            )
-
-            if strict_response.content and strict_response.content[0].text:
-                # FastMCP converts your list of dicts to a JSON string. We parse it back!
-                parsed_data = json.loads(strict_response.content[0].text)
-
-                # If the MCP server sent a single dictionary, wrap it inside a list []
-                if isinstance(parsed_data, dict):
-                   documents_list = [parsed_data]
-                else:
-                   documents_list = parsed_data  # It's already a list of dicts
-    
     return {"documents": documents_list}
+
 
 async def decider_node(state: StudentState) -> dict:
     # 1. Grab the raw documents found by your retrieval node
     raw_documents = getattr(state, "documents", []) or []
-    b64_string = None 
+    b64_string = None
 
-    # 2. Open the modern Streamable HTTP connection to your FastMCP server
-    async with streamable_http_client(settings.MCP_URL) as (read, write, _):
-        async with ClientSession(read, write) as session:
-            await session.initialize()
-
-            img_response = await session.call_tool(
-                name="get_img",
-                arguments={"documents": raw_documents}
-            )
-
-            # 3. Parse the JSON text string directly into our b64_string variable
-            if img_response.content and img_response.content[0].text:
-                img_data = json.loads(img_response.content[0].text)
-                if img_data:
-                    b64_string = img_data.get("img")
+    # 2. Call tools directly — no MCP hop needed
+    img_data = await get_textbook_img(raw_documents)
+    if img_data:
+        b64_string = img_data.get("img")
 
     # 3. Create and append the standalone image payload wrapper
     image_payload = {
         "content": "top_query_image",
         "img_id": raw_documents[0].get("img_id") if raw_documents else None,
-        "b64_string": b64_string 
+        "b64_string": b64_string
     }
-    
+
     # 4. Return this cleanly to state variable
     return {
         "image_payload": image_payload
     }
 
+
 async def generate_answer_node(state: StudentState) -> dict:
-    
+
     #--- GET THE VARS ---#
     grade = state.grade.lower().replace(" ", "")
     subject = state.subject
@@ -152,7 +131,6 @@ async def generate_answer_node(state: StudentState) -> dict:
     docs = state.documents
     history = getattr(state, "history", []) or []
 
-  
     if docs is None:
         docs = []
 
@@ -164,16 +142,19 @@ async def generate_answer_node(state: StudentState) -> dict:
     )
 
     #--- LLM CALL ---#
-    chain = GENERATE_ANSWER_PROMPT | llm_client.bind(max_completion_tokens=600) | StrOutputParser()
+    try:
+        chain = GENERATE_ANSWER_PROMPT | llm_client.bind(max_completion_tokens=600) | StrOutputParser()
+        answer = await chain.ainvoke({
+            "context": context_text,
+            "grade": grade,
+            "subject": subject,
+            "question": query,
+            "level": level,
+            "history_str": history_str
+        })
+    except RateLimitError:
+        raise HTTPException(status_code=429, detail="Service busy, please try again in a moment")
 
-    answer = await chain.ainvoke({
-        "context": context_text,
-        "grade": grade,
-        "subject": subject,
-        "question": query,
-        "level": level,
-        "history_str": history_str
-    })
     answer = str(answer) if answer is not None else ""
 
     return {
@@ -185,32 +166,35 @@ async def generate_answer_node(state: StudentState) -> dict:
         ]
     }
 
+
 def route_after_learning(state: StudentState) -> Literal["casual", "retrieve", "generate"]:
-    intent = state.intent 
+    intent = state.intent
     need_retrieval = getattr(state, "need_retrieval", False) or False
     need_decider = getattr(state, "need_decider", False) or False
 
     if intent == "casual" or intent == "out_of_bounds":
         return "casual"
-        
+
     if need_retrieval:
         return "retrieve"
-        
+
     # If academic, but both retrieval and decider are False (e.g., "What is 4*4?")
     if not need_retrieval and not need_decider:
         return "generate"
-        
+
     # Default fallback safety
     return "generate"
 
+
 def route_after_retrieval(state: StudentState) -> Literal["decider", "generate"]:
     need_decider = getattr(state, "need_decider", False) or False
-    
+
     if need_decider:
         return "decider"
-        
+
     # If need_decider is False, skip straight to generating the answer
     return "generate"
+
 
 # Initialize the state-managed workflow graph
 workflow = StateGraph(StudentState)

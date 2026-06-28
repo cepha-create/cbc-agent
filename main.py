@@ -1,10 +1,10 @@
 import asyncio
 import sys
 import time
+import uuid
 from my_agent.agent import get_graph, get_checkpointer
 from fastapi import FastAPI, Depends, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from my_agent.config import settings, validate_mpesa_config
 from contextlib import asynccontextmanager
@@ -13,14 +13,14 @@ from my_agent.auth.router import router as auth_router
 from my_agent.threads.router import router as threads_router
 from my_agent.subscription.router import router as subscription_router
 from my_agent.auth.dependencies import get_active_session
+from my_agent.auth.supabase_client import init_async_client
 from my_agent.limiter import limiter
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from my_agent.threads.service import (
     create_thread,
-    verify_thread_access,
+    verify_and_check_first,   # replaces verify_thread_access + is_first_message
     save_message,
-    is_first_message,
     update_thread_name,
 )
 from my_agent.subscription.mpesa_service import (
@@ -64,6 +64,9 @@ class StudentRequest(BaseModel):
 async def lifespan(app: FastAPI):
     startup_start = log_stage("Starting app lifespan")
 
+    await init_async_client()
+    log_stage("Async Supabase client ready", startup_start)
+
     pool = await get_pool()
     log_stage("Postgres pool opened", startup_start)
 
@@ -85,13 +88,15 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
-# Register slowapi limiter and its 429 handler
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=[
+      "http://localhost:5173",
+      "https://mwalimumkononi.vercel.app",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -114,27 +119,26 @@ async def execute_agent_turn(
 ):
     user_id = session["user_id"]
 
+    # --- 1. Rate / subscription check (now truly async) --------------------
     try:
-        check_and_enforce_limit(user_id)
+        await check_and_enforce_limit(user_id)
     except ValueError as e:
         if str(e) == "free_limit_reached":
-            raise HTTPException(
-                status_code=402,
-                detail="free_limit_reached",
-            )
+            raise HTTPException(status_code=402, detail="free_limit_reached")
         raise
 
+    # --- 2. Thread resolution (now truly async) ----------------------------
     is_new_thread = request.thread_id is None
 
     if is_new_thread:
-        import uuid
         working_thread_id = str(uuid.uuid4())
         first = True
     else:
-        verify_thread_access(user_id, request.thread_id)
+        # Single parallel round-trip: verifies ownership + checks message count
+        first = await verify_and_check_first(user_id, request.thread_id)
         working_thread_id = request.thread_id
-        first = is_first_message(request.thread_id)
 
+    # --- 3. LangGraph invocation -------------------------------------------
     graph_inputs = {
         "question": request.user_prompt,
         "mode":     request.mode,
@@ -156,11 +160,12 @@ async def execute_agent_turn(
     mode          = final_state.get("mode")
     intent        = final_state.get("intent")
 
+    # --- 4. Persist thread + message (now truly async) ---------------------
     if is_new_thread:
-        create_thread(user_id, name=request.user_prompt[:60], thread_id=working_thread_id)
+        await create_thread(user_id, name=request.user_prompt[:60], thread_id=working_thread_id)
 
     if first:
-        update_thread_name(
+        await update_thread_name(
             thread_id=working_thread_id,
             name=request.user_prompt[:60],
             grade=request.grade,
@@ -168,17 +173,19 @@ async def execute_agent_turn(
             mode=request.mode,
         )
 
-    save_message(
-        thread_id=working_thread_id,
-        user_id=user_id,
-        user_prompt=request.user_prompt,
-        answer=answer,
-        image_payload=image_payload,
-        mode=mode,
-        intent=intent,
+    # save_message and increment_question_count are independent — run together
+    await asyncio.gather(
+        save_message(
+            thread_id=working_thread_id,
+            user_id=user_id,
+            user_prompt=request.user_prompt,
+            answer=answer,
+            image_payload=image_payload,
+            mode=mode,
+            intent=intent,
+        ),
+        increment_question_count(user_id),
     )
-
-    increment_question_count(user_id)
 
     return {
         "thread_id":     working_thread_id,

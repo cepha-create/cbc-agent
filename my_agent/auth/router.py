@@ -25,7 +25,7 @@ class RefreshRequest(BaseModel):
 # ---------------------------------------------------------------------------
 @router.post("/register")
 @limiter.limit("3/minute")
-def register(request: Request, data: AuthRequest):
+async def register(request: Request, data: AuthRequest):
     res = supabase.auth.sign_up({"email": data.email, "password": data.password})
     if not res.user:
         raise HTTPException(status_code=400, detail="Registration failed")
@@ -41,7 +41,7 @@ def register(request: Request, data: AuthRequest):
         {"user_id": user_id, "device_id": data.device_id}
     ).execute()
 
-    get_or_create_subscription(user_id)
+    await get_or_create_subscription(user_id)
 
     return {
         "message": "Registration successful",

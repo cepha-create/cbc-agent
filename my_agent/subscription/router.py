@@ -17,10 +17,10 @@ class InitiatePaymentRequest(BaseModel):
 
 # ── GET /api/v1/subscription ──────────────────────────────────────────────────
 @router.get("")
-def get_subscription(session: dict = Depends(get_active_session)):
+async def get_subscription(session: dict = Depends(get_active_session)):
     """Returns the current user's subscription status."""
     user_id = session["user_id"]
-    sub = get_or_create_subscription(user_id)
+    sub = await get_or_create_subscription(user_id)
     return {
         "status":          sub["status"],
         "questions_used":  sub["questions_used"],
@@ -32,10 +32,10 @@ def get_subscription(session: dict = Depends(get_active_session)):
 
 # ── GET /api/v1/subscription/poll ─────────────────────────────────────────────
 @router.get("/poll")
-def poll_payment_status(session: dict = Depends(get_active_session)):
+async def poll_payment_status(session: dict = Depends(get_active_session)):
     """Lightweight poll endpoint — frontend calls this every 3s after STK push."""
     user_id = session["user_id"]
-    return get_payment_status(user_id)
+    return await get_payment_status(user_id)
 
 
 # ── POST /api/v1/subscription/initiate ───────────────────────────────────────
@@ -72,7 +72,7 @@ async def mpesa_callback(request: Request):
     body = await request.json()
     print("📲 M-Pesa callback received:", body)
     try:
-        process_callback(body)
+        await process_callback(body)
     except Exception as e:
         print(f"⚠️ Callback processing error: {e}")
     # Always return 200 — Daraja retries indefinitely on non-200
