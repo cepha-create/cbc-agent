@@ -51,7 +51,7 @@ CHAT_BODY_TEMPLATE = {
     "subject": "science",
 }
 SAMPLE_PROMPTS = [
-    "What is diffusion?",
+    "What is thermal decompostion?",
     "Can you explain photosynthesis simply?",
     "Why is the sky blue?",
     "What's the difference between speed and velocity?",

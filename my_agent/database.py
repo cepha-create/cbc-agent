@@ -32,3 +32,11 @@ async def close_pool():
     if _pool:
         await _pool.close()
         _pool = None
+
+
+async def ping_pool() -> None:
+    """Lightweight SELECT 1 to keep Neon connections alive and prevent SSL timeouts."""
+    global _pool
+    if _pool:
+        async with _pool.connection() as conn:
+            await conn.execute("SELECT 1")
