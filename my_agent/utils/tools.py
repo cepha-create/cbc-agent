@@ -30,7 +30,7 @@ async def retrieve_textbook(query: str, subject: str, grade: str) -> list:
         return []
 
 
-async def get_textbook_img(documents: list) -> dict:
+async def get_textbook_img(documents: list) -> Optional[dict]:
     if not documents:
         return None
     top_doc = documents[0]
@@ -38,8 +38,16 @@ async def get_textbook_img(documents: list) -> dict:
     if not img_id:
         return None
     try:
-        # Fetch from Supabase Storage
-        res = db.supabase.storage.from_("images").download(f"{img_id}.jpg")
+        # FIX: db.supabase.storage is the SYNC Supabase client — calling it
+        # directly inside this async function blocks the entire event loop
+        # for the duration of the download, stalling every other concurrent
+        # request (auth, chat, payments) on the same process. Wrapping in
+        # asyncio.to_thread runs it on a worker thread instead, keeping the
+        # event loop free. No change to behavior or return value — same
+        # bytes come back, just without blocking everyone else.
+        res = await asyncio.to_thread(
+            db.supabase.storage.from_("images").download, f"{img_id}.jpg"
+        )
         if res:
             img_string = base64.b64encode(res).decode('utf-8')
             return {'img': img_string}

@@ -1,11 +1,11 @@
 # ==========================================
-# 1. IMPORTS FIRST
+# 1. IMPORTS
 # ==========================================
 from pydantic import BaseModel, Field, field_validator
 from typing import List, Dict, Any, Optional, Annotated
 
 # ==========================================
-# 2. REDUCER FUNCTION SECOND (Standalone)
+# 2. REDUCER FUNCTION 
 # ==========================================
 def token_capped_history_reducer(current: list, incoming: list) -> list:
     """
@@ -66,13 +66,13 @@ class StudentState(BaseModel):
     # --- Progress ---
     mastered_hashes: Optional[List[str]] = Field(default_factory=list)
     
-    # Now Python knows exactly what the reducer is!
+
     history: Annotated[
         Optional[List[Dict[str, str]]], 
         token_capped_history_reducer
     ] = Field(default_factory=list)
 
-    # --- Validator stays at the bottom of the class ---
+    # Constructs the history into role and actual content
     @field_validator("history", mode="before")
     def normalize_history(cls, history):
         if history is None:

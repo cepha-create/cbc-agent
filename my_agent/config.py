@@ -20,11 +20,22 @@ class Settings:
     SUPABASE_URL: str = os.environ.get("SUPABASE_URL", "")
     SUPABASE_KEY: str = os.environ.get("SUPABASE_KEY", "")
 
+    # ── Postgres connection pool ────────────────────────────────────────────
+    # Conservative default to stay under Neon free-tier connection caps.
+    # Bump this once you upgrade Neon — no code change needed elsewhere.
+    DB_POOL_MAX_SIZE: int = int(os.environ.get("DB_POOL_MAX_SIZE", "5"))
+
     # ── IntaSend ──────────────────────────────────────────────────────────────
     INTASEND_API_KEY: str      = os.environ.get("INTASEND_API_KEY", "")
     INTASEND_BASE_URL: str     = os.environ.get("INTASEND_BASE_URL", "https://sandbox.intasend.com")
     INTASEND_CALLBACK_URL: str = os.environ.get("INTASEND_CALLBACK_URL", "")
     MPESA_AMOUNT: int          = int(os.environ.get("MPESA_AMOUNT", "1"))
+
+    # The secret string you set in IntaSend's dashboard "Challenge" field
+    # when registering the webhook. IntaSend echoes it back in every
+    # callback payload as body["challenge"] — used to verify a callback
+    # actually came from IntaSend and not a forged request.
+    INTASEND_WEBHOOK_CHALLENGE: str = os.environ.get("INTASEND_WEBHOOK_CHALLENGE", "")
 
 settings = Settings()
 
@@ -34,5 +45,7 @@ def validate_mpesa_config() -> None:
         warnings.append("INTASEND_API_KEY")
     if not settings.INTASEND_CALLBACK_URL:
         warnings.append("INTASEND_CALLBACK_URL")
+    if not settings.INTASEND_WEBHOOK_CHALLENGE:
+        warnings.append("INTASEND_WEBHOOK_CHALLENGE")
     if warnings:
         print(f"⚠️  WARNING: Missing IntaSend config vars: {', '.join(warnings)} — payments will fail")

@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from my_agent.config import settings, validate_mpesa_config
 from contextlib import asynccontextmanager
-from my_agent.database import get_pool, close_pool, ping_pool
+from my_agent.database import get_pool, close_pool, ping_pool, evict_old_checkpoints
 from my_agent.auth.router import router as auth_router
 from my_agent.threads.router import router as threads_router
 from my_agent.subscription.router import router as subscription_router
@@ -70,6 +70,17 @@ async def _db_keepalive_loop() -> None:
             print(f"⚠️ DB keepalive ping failed: {e}")
 
 
+async def _checkpoint_eviction_loop() -> None:
+    """Trims old LangGraph checkpoints every 6 hours to bound table growth."""
+    while True:
+        await asyncio.sleep(6 * 60 * 60)  # 6 hours
+        try:
+            await evict_old_checkpoints(keep_last=4)
+            print("🧹 Checkpoint eviction completed")
+        except Exception as e:
+            print(f"⚠️ Checkpoint eviction failed: {e}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     startup_start = log_stage("Starting app lifespan")
@@ -90,16 +101,22 @@ async def lifespan(app: FastAPI):
     print("✅ Postgres checkpointer and Graph ready")
     validate_mpesa_config()
 
-    # Start DB keepalive background task
+    # Start background tasks
     keepalive_task = asyncio.create_task(_db_keepalive_loop())
-    log_stage("DB keepalive loop started (every 3.5 min)", startup_start)
+    eviction_task = asyncio.create_task(_checkpoint_eviction_loop())
+    log_stage("DB keepalive + checkpoint eviction loops started", startup_start)
 
     yield
 
-    # Clean shutdown — cancel the keepalive loop
+    # Clean shutdown — cancel background loops
     keepalive_task.cancel()
+    eviction_task.cancel()
     try:
         await keepalive_task
+    except asyncio.CancelledError:
+        pass
+    try:
+        await eviction_task
     except asyncio.CancelledError:
         pass
 
@@ -134,8 +151,10 @@ def get_graph_dependency(request: Request):
 
 
 @app.post("/api/v1/chat")
+@limiter.limit("10/minute")
 async def execute_agent_turn(
-    request: StudentRequest,
+    request: Request,
+    payload: StudentRequest,
     graph=Depends(get_graph_dependency),
     session: dict = Depends(get_active_session),
 ):
@@ -150,25 +169,37 @@ async def execute_agent_turn(
         raise
 
     # --- 2. Thread resolution ---------------------------------------------
-    is_new_thread = request.thread_id is None
+    is_new_thread = payload.thread_id is None
 
     if is_new_thread:
         working_thread_id = str(uuid.uuid4())
         first = True
     else:
-        first = await verify_and_check_first(user_id, request.thread_id)
-        working_thread_id = request.thread_id
+        first = await verify_and_check_first(user_id, payload.thread_id)
+        working_thread_id = payload.thread_id
 
     # --- 3. LangGraph invocation ------------------------------------------
     graph_inputs = {
-        "question": request.user_prompt,
-        "mode":     request.mode,
-        "grade":    request.grade,
-        "subject":  request.subject,
+        "question": payload.user_prompt,
+        "mode":     payload.mode,
+        "grade":    payload.grade,
+        "subject":  payload.subject,
     }
 
     config = {"configurable": {"thread_id": working_thread_id}}
-    final_state = await graph.ainvoke(graph_inputs, config=config)
+
+    try:
+        final_state = await graph.ainvoke(graph_inputs, config=config)
+    except HTTPException:
+        # RateLimitError from Groq already raises a clean HTTPException
+        # inside the graph nodes — let that pass through untouched.
+        raise
+    except Exception as e:
+        print(f"⚠️ Graph invocation failed: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail="Something went wrong generating a response. Please try again.",
+        )
 
     if "messages" in final_state and final_state["messages"]:
         print("DEBUG: Last message content:", final_state["messages"][-1].content)
@@ -183,22 +214,22 @@ async def execute_agent_turn(
 
     # --- 4. Persist thread + message --------------------------------------
     if is_new_thread:
-        await create_thread(user_id, name=request.user_prompt[:60], thread_id=working_thread_id)
+        await create_thread(user_id, name=payload.user_prompt[:60], thread_id=working_thread_id)
 
     if first:
         await update_thread_name(
             thread_id=working_thread_id,
-            name=request.user_prompt[:60],
-            grade=request.grade,
-            subject=request.subject,
-            mode=request.mode,
+            name=payload.user_prompt[:60],
+            grade=payload.grade,
+            subject=payload.subject,
+            mode=payload.mode,
         )
 
     await asyncio.gather(
         save_message(
             thread_id=working_thread_id,
             user_id=user_id,
-            user_prompt=request.user_prompt,
+            user_prompt=payload.user_prompt,
             answer=answer,
             image_payload=image_payload,
             mode=mode,

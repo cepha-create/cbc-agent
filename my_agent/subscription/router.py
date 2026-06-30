@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
+from my_agent.config import settings
 from my_agent.auth.dependencies import get_active_session
 from my_agent.subscription.mpesa_service import (
     get_or_create_subscription,
@@ -65,15 +66,36 @@ async def initiate_payment(
 
 
 # ── POST /api/v1/subscription/callback ───────────────────────────────────────
-# Public endpoint — no auth, Daraja calls this directly
+# Public endpoint — no auth, IntaSend calls this directly.
+#
+# SECURITY: verifies the `challenge` field IntaSend echoes back against the
+# secret you set in their dashboard's webhook config (INTASEND_WEBHOOK_CHALLENGE
+# in your .env / Settings). Without this, anyone who finds this URL could POST
+# a fake "payment complete" event and activate a subscription for free —
+# this check is what prevents that.
 @router.post("/callback")
 async def mpesa_callback(request: Request):
-    """Receives M-Pesa payment confirmation from Daraja."""
+    """Receives M-Pesa payment confirmation from IntaSend."""
     body = await request.json()
     print("📲 M-Pesa callback received:", body)
+
+    challenge = body.get("challenge")
+    expected = settings.INTASEND_WEBHOOK_CHALLENGE
+
+    if not expected:
+        # Misconfiguration — fail loudly in logs rather than silently
+        # accepting unverified callbacks.
+        print("⚠️ INTASEND_WEBHOOK_CHALLENGE is not set — rejecting all callbacks")
+        raise HTTPException(status_code=500, detail="Webhook verification not configured")
+
+    if challenge != expected:
+        print("⚠️ Webhook challenge mismatch — rejecting callback")
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+
     try:
         await process_callback(body)
     except Exception as e:
         print(f"⚠️ Callback processing error: {e}")
-    # Always return 200 — Daraja retries indefinitely on non-200
+    # Always return 200 — IntaSend retries on non-200, but only after
+    # verification has already passed above.
     return {"ResultCode": 0, "ResultDesc": "Accepted"}
