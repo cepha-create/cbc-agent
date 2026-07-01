@@ -1,7 +1,12 @@
 import asyncio
 from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel
-from my_agent.auth.supabase_client import supabase, SUPABASE_URL, SUPABASE_KEY
+from my_agent.auth.supabase_client import (
+    supabase_auth,
+    supabase_admin,
+    SUPABASE_URL,
+    SUPABASE_KEY,
+)
 from my_agent.subscription.mpesa_service import get_or_create_subscription
 from my_agent.http_client import get_http_client
 from my_agent.limiter import limiter
@@ -39,7 +44,7 @@ class ResetPasswordRequest(BaseModel):
 
 def _revoke_sessions(user_id: str) -> None:
     """Sync helper — run via asyncio.to_thread."""
-    supabase.table("sessions") \
+    supabase_admin.table("sessions") \
         .update({"revoked": True}) \
         .eq("user_id", user_id) \
         .eq("revoked", False) \
@@ -48,14 +53,14 @@ def _revoke_sessions(user_id: str) -> None:
 
 def _insert_session(user_id: str, device_id: str) -> None:
     """Sync helper — run via asyncio.to_thread."""
-    supabase.table("sessions").insert(
+    supabase_admin.table("sessions").insert(
         {"user_id": user_id, "device_id": device_id, "revoked": False}
     ).execute()
 
 
 def _revoke_device_session(user_id: str, device_id: str) -> None:
     """Sync helper — run via asyncio.to_thread."""
-    supabase.table("sessions") \
+    supabase_admin.table("sessions") \
         .update({"revoked": True}) \
         .eq("user_id", user_id) \
         .eq("device_id", device_id) \
@@ -64,7 +69,7 @@ def _revoke_device_session(user_id: str, device_id: str) -> None:
 
 def _get_active_session_row(user_id: str, device_id: str) -> list:
     """Sync helper — run via asyncio.to_thread."""
-    res = supabase.table("sessions") \
+    res = supabase_auth.table("sessions") \
         .select("id") \
         .eq("user_id", user_id) \
         .eq("device_id", device_id) \
@@ -75,7 +80,7 @@ def _get_active_session_row(user_id: str, device_id: str) -> list:
 
 def _get_me_session_row(user_id: str, device_id: str) -> list:
     """Sync helper — run via asyncio.to_thread."""
-    res = supabase.table("sessions") \
+    res = supabase_auth.table("sessions") \
         .select("*") \
         .eq("user_id", user_id) \
         .eq("device_id", device_id) \
@@ -91,7 +96,8 @@ def _get_me_session_row(user_id: str, device_id: str) -> list:
 @limiter.limit("3/minute")
 async def register(request: Request, data: AuthRequest):
     res = await asyncio.to_thread(
-        supabase.auth.sign_up, {"email": data.email, "password": data.password}
+        supabase_auth.auth.sign_up,
+        {"email": data.email, "password": data.password},
     )
     if not res.user:
         raise HTTPException(status_code=400, detail="Registration failed")
@@ -126,7 +132,7 @@ async def register(request: Request, data: AuthRequest):
 async def login(request: Request, data: AuthRequest):
     try:
         auth_res = await asyncio.to_thread(
-            supabase.auth.sign_in_with_password,
+            supabase_auth.auth.sign_in_with_password,
             {"email": data.email, "password": data.password},
         )
         if auth_res.user is None or auth_res.session is None:
