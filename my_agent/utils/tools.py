@@ -1,7 +1,5 @@
 from typing import List, Optional, Dict, Any
 from my_agent.utils.db import db
-import base64
-import asyncio
 import random
 
 
@@ -31,29 +29,26 @@ async def retrieve_textbook(query: str, subject: str, grade: str) -> list:
 
 
 async def get_textbook_img(documents: list) -> Optional[dict]:
+    """
+    Returns the img_id of the top document so the frontend can construct
+    a public Supabase Storage URL directly — no server-side image download
+    needed since the bucket is public.
+
+    Previously this fetched the raw bytes and returned base64, which:
+      1. Blocked the event loop (sync Supabase Storage SDK call)
+      2. Stored large base64 strings in the messages table
+      3. Made every thread load transfer the full image bytes
+
+    Now we just pass the img_id through and let the frontend build:
+      {SUPABASE_URL}/storage/v1/object/public/images/{img_id}.jpg
+    """
     if not documents:
         return None
     top_doc = documents[0]
     img_id = top_doc.get('img_id')
     if not img_id:
         return None
-    try:
-        # FIX: db.supabase.storage is the SYNC Supabase client — calling it
-        # directly inside this async function blocks the entire event loop
-        # for the duration of the download, stalling every other concurrent
-        # request (auth, chat, payments) on the same process. Wrapping in
-        # asyncio.to_thread runs it on a worker thread instead, keeping the
-        # event loop free. No change to behavior or return value — same
-        # bytes come back, just without blocking everyone else.
-        res = await asyncio.to_thread(
-            db.supabase.storage.from_("images").download, f"{img_id}.jpg"
-        )
-        if res:
-            img_string = base64.b64encode(res).decode('utf-8')
-            return {'img': img_string}
-    except Exception as e:
-        print(f"❌ Image fetch error: {e}")
-    return None
+    return {'img_id': img_id}
 
 
 async def pick_textbook_fact(query: str, subject: str, grade: str, mastered_hashes: List[str]) -> Optional[Dict[str, Any]]:

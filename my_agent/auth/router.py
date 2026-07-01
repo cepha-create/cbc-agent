@@ -1,8 +1,9 @@
-import httpx
+import asyncio
 from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel
 from my_agent.auth.supabase_client import supabase, SUPABASE_URL, SUPABASE_KEY
 from my_agent.subscription.mpesa_service import get_or_create_subscription
+from my_agent.http_client import get_http_client
 from my_agent.limiter import limiter
 
 router = APIRouter(prefix="/api/v1/auth")
@@ -30,12 +31,68 @@ class ResetPasswordRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# All supabase.table(...).execute() calls use the SYNC postgrest client.
+# Calling them directly inside async def blocks the event loop for the
+# duration of the HTTP round-trip (~50-200ms each). Every one is wrapped
+# in asyncio.to_thread so the event loop stays free for other requests.
+# ---------------------------------------------------------------------------
+
+def _revoke_sessions(user_id: str) -> None:
+    """Sync helper — run via asyncio.to_thread."""
+    supabase.table("sessions") \
+        .update({"revoked": True}) \
+        .eq("user_id", user_id) \
+        .eq("revoked", False) \
+        .execute()
+
+
+def _insert_session(user_id: str, device_id: str) -> None:
+    """Sync helper — run via asyncio.to_thread."""
+    supabase.table("sessions").insert(
+        {"user_id": user_id, "device_id": device_id, "revoked": False}
+    ).execute()
+
+
+def _revoke_device_session(user_id: str, device_id: str) -> None:
+    """Sync helper — run via asyncio.to_thread."""
+    supabase.table("sessions") \
+        .update({"revoked": True}) \
+        .eq("user_id", user_id) \
+        .eq("device_id", device_id) \
+        .execute()
+
+
+def _get_active_session_row(user_id: str, device_id: str) -> list:
+    """Sync helper — run via asyncio.to_thread."""
+    res = supabase.table("sessions") \
+        .select("id") \
+        .eq("user_id", user_id) \
+        .eq("device_id", device_id) \
+        .eq("revoked", False) \
+        .execute()
+    return res.data
+
+
+def _get_me_session_row(user_id: str, device_id: str) -> list:
+    """Sync helper — run via asyncio.to_thread."""
+    res = supabase.table("sessions") \
+        .select("*") \
+        .eq("user_id", user_id) \
+        .eq("device_id", device_id) \
+        .eq("revoked", False) \
+        .execute()
+    return res.data
+
+
+# ---------------------------------------------------------------------------
 # REGISTER — rate limited: 3 attempts per minute per IP
 # ---------------------------------------------------------------------------
 @router.post("/register")
 @limiter.limit("3/minute")
-def register(request: Request, data: AuthRequest):
-    res = supabase.auth.sign_up({"email": data.email, "password": data.password})
+async def register(request: Request, data: AuthRequest):
+    res = await asyncio.to_thread(
+        supabase.auth.sign_up, {"email": data.email, "password": data.password}
+    )
     if not res.user:
         raise HTTPException(status_code=400, detail="Registration failed")
 
@@ -44,13 +101,12 @@ def register(request: Request, data: AuthRequest):
     if res.session is None:
         return {"message": "Registration successful. Please confirm your email before logging in."}
 
-    supabase.table("sessions").update({"revoked": True}) \
-        .eq("user_id", user_id).eq("device_id", data.device_id).execute()
-    supabase.table("sessions").insert(
-        {"user_id": user_id, "device_id": data.device_id, "revoked": False}
-    ).execute()
+    # Single-device-per-user: revoke any existing active session, insert new one
+    await asyncio.to_thread(_revoke_sessions, user_id)
+    await asyncio.to_thread(_insert_session, user_id, data.device_id)
 
-    get_or_create_subscription(user_id)
+    # FIX #1: was missing await — subscription row was never created on register
+    await get_or_create_subscription(user_id)
 
     return {
         "message": "Registration successful",
@@ -67,10 +123,11 @@ def register(request: Request, data: AuthRequest):
 # ---------------------------------------------------------------------------
 @router.post("/login")
 @limiter.limit("5/minute")
-def login(request: Request, data: AuthRequest):
+async def login(request: Request, data: AuthRequest):
     try:
-        auth_res = supabase.auth.sign_in_with_password(
-            {"email": data.email, "password": data.password}
+        auth_res = await asyncio.to_thread(
+            supabase.auth.sign_in_with_password,
+            {"email": data.email, "password": data.password},
         )
         if auth_res.user is None or auth_res.session is None:
             raise ValueError("No user/session returned")
@@ -79,11 +136,9 @@ def login(request: Request, data: AuthRequest):
 
     user_id = auth_res.user.id
 
-    supabase.table("sessions").update({"revoked": True}) \
-        .eq("user_id", user_id).eq("revoked", False).execute()
-    supabase.table("sessions").insert(
-        {"user_id": user_id, "device_id": data.device_id, "revoked": False}
-    ).execute()
+    # Single-device-per-user: revoke all active sessions, insert new one
+    await asyncio.to_thread(_revoke_sessions, user_id)
+    await asyncio.to_thread(_insert_session, user_id, data.device_id)
 
     return {
         "access_token": auth_res.session.access_token,
@@ -95,85 +150,64 @@ def login(request: Request, data: AuthRequest):
 
 
 # ---------------------------------------------------------------------------
-# LOGOUT — unchanged
+# LOGOUT
 # ---------------------------------------------------------------------------
 @router.post("/logout")
 async def logout(authorization: str = Header(...), x_device_id: str = Header(...)):
     token = authorization.removeprefix("Bearer ").strip()
+    client = get_http_client()
 
-    async with httpx.AsyncClient() as client:
-        user_res = await client.get(
-            f"{SUPABASE_URL}/auth/v1/user",
-            headers={
-                "Authorization": f"Bearer {token}",
-                "apikey": SUPABASE_KEY,
-            },
+    user_res = await client.get(
+        f"{SUPABASE_URL}/auth/v1/user",
+        headers={"Authorization": f"Bearer {token}", "apikey": SUPABASE_KEY},
+    )
+    if user_res.status_code != 200:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    user_data = user_res.json()
+    if not user_data.get("id"):
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+    await asyncio.to_thread(_revoke_device_session, user_data["id"], x_device_id)
+
+    try:
+        await client.post(
+            f"{SUPABASE_URL}/auth/v1/logout",
+            headers={"Authorization": f"Bearer {token}", "apikey": SUPABASE_KEY},
         )
-        if user_res.status_code != 200:
-            raise HTTPException(status_code=401, detail="Invalid token")
-        user_data = user_res.json()
-        if not user_data.get("id"):
-            raise HTTPException(status_code=401, detail="Invalid token")
-
-        supabase.table("sessions") \
-            .update({"revoked": True}) \
-            .eq("user_id", user_data["id"]) \
-            .eq("device_id", x_device_id) \
-            .execute()
-
-        try:
-            await client.post(
-                f"{SUPABASE_URL}/auth/v1/logout",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "apikey": SUPABASE_KEY,
-                },
-            )
-        except Exception:
-            pass
+    except Exception:
+        pass
 
     return {"message": "Logged out"}
 
 
 # ---------------------------------------------------------------------------
-# REFRESH
-# Fix: sessions check now runs BEFORE the Supabase call so we never consume
-# a refresh token and then fail — which would permanently lock the user out.
+# REFRESH — identity-first: Supabase exchange → then session check
 # ---------------------------------------------------------------------------
 @router.post("/refresh")
 async def refresh(data: RefreshRequest):
-    # ── Step 1: verify the device session BEFORE touching Supabase ──────────
-    # Decode the user_id from the refresh token without validating it —
-    # we just need it to look up the session row.
-    # Instead, we check by device_id alone first, then validate with Supabase.
-    row = supabase.table("sessions") \
-        .select("user_id") \
-        .eq("device_id", data.device_id) \
-        .eq("revoked", False) \
-        .execute()
+    client = get_http_client()
 
-    if not row.data:
-        raise HTTPException(status_code=401, detail="Device not authorized or session revoked")
-
-    # ── Step 2: exchange the refresh token with Supabase ────────────────────
+    # Step 1: establish identity via Supabase token exchange
     try:
-        async with httpx.AsyncClient() as client:
-            res = await client.post(
-                f"{SUPABASE_URL}/auth/v1/token?grant_type=refresh_token",
-                json={"refresh_token": data.refresh_token},
-                headers={
-                    "apikey": SUPABASE_KEY,
-                    "Content-Type": "application/json",
-                },
-            )
+        res = await client.post(
+            f"{SUPABASE_URL}/auth/v1/token?grant_type=refresh_token",
+            json={"refresh_token": data.refresh_token},
+            headers={"apikey": SUPABASE_KEY, "Content-Type": "application/json"},
+        )
         if res.status_code != 200:
             raise ValueError(f"Supabase returned {res.status_code}: {res.text}")
         session_data = res.json()
-        if not session_data.get("access_token"):
-            raise ValueError("No access_token in response")
+        user_id = session_data.get("user", {}).get("id")
+        if not session_data.get("access_token") or not user_id:
+            raise ValueError("Incomplete response from Supabase")
     except Exception as e:
         print(f"[refresh] Supabase token exchange failed: {e}")
         raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
+
+    # Step 2: verify user_id + device_id is still the active session
+    row = await asyncio.to_thread(_get_active_session_row, user_id, data.device_id)
+    if not row:
+        raise HTTPException(status_code=401, detail="Device not authorized or session revoked")
 
     return {
         "access_token":  session_data["access_token"],
@@ -184,76 +218,64 @@ async def refresh(data: RefreshRequest):
 
 
 # ---------------------------------------------------------------------------
-# ME — unchanged
+# ME
 # ---------------------------------------------------------------------------
 @router.get("/me")
 async def me(authorization: str = Header(...), x_device_id: str = Header(...)):
     token = authorization.removeprefix("Bearer ").strip()
+    client = get_http_client()
 
-    async with httpx.AsyncClient() as client:
-        res = await client.get(
-            f"{SUPABASE_URL}/auth/v1/user",
-            headers={
-                "Authorization": f"Bearer {token}",
-                "apikey": SUPABASE_KEY,
-            },
-        )
+    res = await client.get(
+        f"{SUPABASE_URL}/auth/v1/user",
+        headers={"Authorization": f"Bearer {token}", "apikey": SUPABASE_KEY},
+    )
     if res.status_code != 200:
         raise HTTPException(status_code=401, detail="Invalid token")
     user_data = res.json()
     if not user_data.get("id"):
         raise HTTPException(status_code=401, detail="Invalid token")
 
-    row = supabase.table("sessions") \
-        .select("*") \
-        .eq("user_id", user_data["id"]) \
-        .eq("device_id", x_device_id) \
-        .eq("revoked", False) \
-        .execute()
-
-    if not row.data:
+    row = await asyncio.to_thread(_get_me_session_row, user_data["id"], x_device_id)
+    if not row:
         raise HTTPException(status_code=401, detail="Device not authorized or session revoked")
 
     return {
-        "user_id": user_data["id"],
-        "email":   user_data["email"],
+        "user_id":   user_data["id"],
+        "email":     user_data["email"],
         "device_id": x_device_id,
     }
 
 
 # ---------------------------------------------------------------------------
-# FORGOT PASSWORD — unchanged
+# FORGOT PASSWORD
 # ---------------------------------------------------------------------------
 @router.post("/forgot-password")
 async def forgot_password(data: ForgotPasswordRequest):
-    async with httpx.AsyncClient() as client:
-        await client.post(
-            f"{SUPABASE_URL}/auth/v1/recover",
-            json={"email": data.email},
-            params={"redirect_to": data.redirect_to},
-            headers={
-                "apikey": SUPABASE_KEY,
-                "Content-Type": "application/json",
-            },
-        )
+    client = get_http_client()
+    await client.post(
+        f"{SUPABASE_URL}/auth/v1/recover",
+        json={"email": data.email},
+        params={"redirect_to": data.redirect_to},
+        headers={"apikey": SUPABASE_KEY, "Content-Type": "application/json"},
+    )
     return {"message": "If that email is registered, a reset link has been sent."}
 
 
 # ---------------------------------------------------------------------------
-# RESET PASSWORD — unchanged
+# RESET PASSWORD
 # ---------------------------------------------------------------------------
 @router.post("/reset-password")
 async def reset_password(data: ResetPasswordRequest):
-    async with httpx.AsyncClient() as client:
-        res = await client.put(
-            f"{SUPABASE_URL}/auth/v1/user",
-            json={"password": data.new_password},
-            headers={
-                "Authorization": f"Bearer {data.access_token}",
-                "apikey": SUPABASE_KEY,
-                "Content-Type": "application/json",
-            },
-        )
+    client = get_http_client()
+    res = await client.put(
+        f"{SUPABASE_URL}/auth/v1/user",
+        json={"password": data.new_password},
+        headers={
+            "Authorization": f"Bearer {data.access_token}",
+            "apikey": SUPABASE_KEY,
+            "Content-Type": "application/json",
+        },
+    )
     if res.status_code != 200:
         raise HTTPException(status_code=400, detail="Invalid or expired reset token")
     return {"message": "Password updated successfully"}

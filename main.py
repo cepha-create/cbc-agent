@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from my_agent.config import settings, validate_mpesa_config
 from contextlib import asynccontextmanager
 from my_agent.database import get_pool, close_pool, ping_pool, evict_old_checkpoints
+from my_agent.http_client import init_http_client, close_http_client
 from my_agent.auth.router import router as auth_router
 from my_agent.threads.router import router as threads_router
 from my_agent.subscription.router import router as subscription_router
@@ -63,7 +64,7 @@ class StudentRequest(BaseModel):
 async def _db_keepalive_loop() -> None:
     """Ping Neon every 3.5 minutes to prevent SSL connection timeouts."""
     while True:
-        await asyncio.sleep(210)  # 3.5 minutes
+        await asyncio.sleep(210)
         try:
             await ping_pool()
         except Exception as e:
@@ -73,7 +74,7 @@ async def _db_keepalive_loop() -> None:
 async def _checkpoint_eviction_loop() -> None:
     """Trims old LangGraph checkpoints every 6 hours to bound table growth."""
     while True:
-        await asyncio.sleep(6 * 60 * 60)  # 6 hours
+        await asyncio.sleep(6 * 60 * 60)
         try:
             await evict_old_checkpoints(keep_last=4)
             print("🧹 Checkpoint eviction completed")
@@ -88,6 +89,11 @@ async def lifespan(app: FastAPI):
     await init_async_client()
     log_stage("Async Supabase client ready", startup_start)
 
+    # FIX #12: shared httpx client initialized once here — reused across all
+    # auth/dependency requests instead of creating a new client per request.
+    await init_http_client()
+    log_stage("Shared HTTP client ready", startup_start)
+
     pool = await get_pool()
     log_stage("Postgres pool opened", startup_start)
 
@@ -101,14 +107,13 @@ async def lifespan(app: FastAPI):
     print("✅ Postgres checkpointer and Graph ready")
     validate_mpesa_config()
 
-    # Start background tasks
     keepalive_task = asyncio.create_task(_db_keepalive_loop())
     eviction_task = asyncio.create_task(_checkpoint_eviction_loop())
     log_stage("DB keepalive + checkpoint eviction loops started", startup_start)
 
     yield
 
-    # Clean shutdown — cancel background loops
+    # Clean shutdown
     keepalive_task.cancel()
     eviction_task.cancel()
     try:
@@ -120,8 +125,9 @@ async def lifespan(app: FastAPI):
     except asyncio.CancelledError:
         pass
 
+    await close_http_client()
     await close_pool()
-    log_stage("Database pool closed", startup_start)
+    log_stage("HTTP client and database pool closed", startup_start)
     print("🗄️ Database pool closed")
 
 
@@ -191,8 +197,6 @@ async def execute_agent_turn(
     try:
         final_state = await graph.ainvoke(graph_inputs, config=config)
     except HTTPException:
-        # RateLimitError from Groq already raises a clean HTTPException
-        # inside the graph nodes — let that pass through untouched.
         raise
     except Exception as e:
         print(f"⚠️ Graph invocation failed: {e}")
@@ -204,13 +208,18 @@ async def execute_agent_turn(
     if "messages" in final_state and final_state["messages"]:
         print("DEBUG: Last message content:", final_state["messages"][-1].content)
 
-    answer        = final_state.get("answer")
-    raw_payload   = final_state.get("image_payload")
+    answer    = final_state.get("answer")
+    mode      = final_state.get("mode")
+    intent    = final_state.get("intent")
+
+    # FIX #15: image_payload now carries only img_id (a short string), not
+    # base64. decider_node returns {"content": ..., "img_id": ...}.
+    # We extract just the img_id and store/return that — the frontend
+    # constructs the full public Storage URL itself.
+    raw_image = final_state.get("image_payload")
     image_payload = (
-        raw_payload.get("b64_string") if isinstance(raw_payload, dict) else raw_payload
+        raw_image.get("img_id") if isinstance(raw_image, dict) else None
     )
-    mode          = final_state.get("mode")
-    intent        = final_state.get("intent")
 
     # --- 4. Persist thread + message --------------------------------------
     if is_new_thread:
@@ -243,7 +252,7 @@ async def execute_agent_turn(
         "mode":          mode,
         "intent":        intent,
         "answer":        answer,
-        "image_payload": image_payload,
+        "image_payload": image_payload,  # img_id or None
     }
 
 

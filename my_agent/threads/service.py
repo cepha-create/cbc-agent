@@ -1,6 +1,7 @@
 import asyncio
 from fastapi import HTTPException
 import my_agent.auth.supabase_client as _sb_module
+from my_agent.database import get_pool
 
 
 def _db():
@@ -92,7 +93,7 @@ async def save_message(
         "user_id":       user_id,
         "user_prompt":   user_prompt,
         "answer":        answer,
-        "image_payload": image_payload,
+        "image_payload": image_payload,  # now stores img_id only, not base64
         "mode":          mode,
         "intent":        intent,
     }).execute()
@@ -123,4 +124,26 @@ async def is_first_message(thread_id: str) -> bool:
 
 async def delete_thread(thread_id: str, user_id: str) -> None:
     await verify_thread_access(user_id, thread_id)
+
+    # Delete the thread — messages cascade automatically via ON DELETE CASCADE
+    # on the messages.thread_id FK. LangGraph checkpoint tables have no FK
+    # to threads (they reference thread_id as plain text in Neon), so we
+    # clean those up explicitly before deleting the thread row.
+    #
+    # FIX #13: checkpoint rows previously orphaned on thread delete, causing
+    # unbounded growth in Neon independently of the 6-hour eviction loop.
+    pool = await get_pool()
+    async with pool.connection() as conn:
+        # Delete in dependency order: writes and blobs first, then checkpoints
+        await conn.execute(
+            "DELETE FROM checkpoint_writes WHERE thread_id = %s", (thread_id,)
+        )
+        await conn.execute(
+            "DELETE FROM checkpoint_blobs WHERE thread_id = %s", (thread_id,)
+        )
+        await conn.execute(
+            "DELETE FROM checkpoints WHERE thread_id = %s", (thread_id,)
+        )
+
+    # Delete the thread itself (cascades to messages)
     await _db().table("threads").delete().eq("id", thread_id).execute()

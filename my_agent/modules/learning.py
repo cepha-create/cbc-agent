@@ -3,7 +3,6 @@ from my_agent.utils.state import StudentState
 from langchain_core.output_parsers import JsonOutputParser, StrOutputParser
 from langgraph.graph import StateGraph, START, END
 from typing import Literal
-import json
 from my_agent.prompts import (
     LEARNING_CLASSIFY_PROMPT,
     GENERATE_ANSWER_PROMPT,
@@ -20,7 +19,6 @@ async def learning_node(state: StudentState) -> dict:
     Extracts the user's question and subject to classify their intent,
     returning ONLY the updated state modifications.
     """
-    # 1. Safely extract ONLY what this node cares about
     query = state.question
     subject = state.subject
     history = getattr(state, "history", []) or []
@@ -31,7 +29,6 @@ async def learning_node(state: StudentState) -> dict:
         else "No prior conversation."
     )
 
-    # 2. Run your classification chain
     try:
         chain = LEARNING_CLASSIFY_PROMPT | llm_client | JsonOutputParser()
         result = await chain.ainvoke({
@@ -42,7 +39,6 @@ async def learning_node(state: StudentState) -> dict:
     except RateLimitError:
         raise HTTPException(status_code=429, detail="Service busy, please try again in a moment")
 
-    # 3. Return ONLY the new updates.
     return {
         "intent": result.get("intent"),
         "level": result.get("level"),
@@ -52,7 +48,6 @@ async def learning_node(state: StudentState) -> dict:
 
 
 async def casual_handler_node(state: StudentState) -> dict:
-    # 1. Safely extract ONLY what this node cares about
     query = state.question
     subject = state.subject
     history = getattr(state, "history", []) or []
@@ -63,9 +58,8 @@ async def casual_handler_node(state: StudentState) -> dict:
         else "No prior conversation."
     )
 
-    # 2. Build chain
     try:
-        chain = CASUAL_HANDLER_PROMPT | llm_client.bind(max_completion_tokens=150) | StrOutputParser()
+        chain = CASUAL_HANDLER_PROMPT | llm_client.bind(max_completion_tokens=250) | StrOutputParser()
         answer = await chain.ainvoke({
             "question": query,
             "subject": subject,
@@ -76,7 +70,6 @@ async def casual_handler_node(state: StudentState) -> dict:
 
     answer = str(answer) if answer is not None else ""
 
-    # Return updated state immutably
     return {
         "answer": answer,
         "history": [
@@ -87,43 +80,37 @@ async def casual_handler_node(state: StudentState) -> dict:
 
 
 async def retrieval_node(state: StudentState) -> dict:
-    # 1. Safely extract ONLY what this node cares about
     grade = state.grade.lower().replace(" ", "")
     subject = state.subject.lower()
     query = state.question
 
-    # 2. Call tools directly — no MCP hop needed
     documents_list = await retrieve_textbook(query, subject, grade)
 
     return {"documents": documents_list}
 
 
 async def decider_node(state: StudentState) -> dict:
-    # 1. Grab the raw documents found by your retrieval node
     raw_documents = getattr(state, "documents", []) or []
-    b64_string = None
 
-    # 2. Call tools directly — no MCP hop needed
+    # FIX: previously called get_textbook_img which downloaded the full image
+    # bytes from Supabase Storage (blocking call) and returned base64.
+    # Since the images bucket is public, we only need the img_id — the
+    # frontend constructs the URL directly. No download, no base64, no
+    # event loop blocking.
     img_data = await get_textbook_img(raw_documents)
-    if img_data:
-        b64_string = img_data.get("img")
+    img_id = img_data.get("img_id") if img_data else None
 
-    # 3. Create and append the standalone image payload wrapper
     image_payload = {
         "content": "top_query_image",
-        "img_id": raw_documents[0].get("img_id") if raw_documents else None,
-        "b64_string": b64_string
+        "img_id": img_id,
     }
 
-    # 4. Return this cleanly to state variable
     return {
         "image_payload": image_payload
     }
 
 
 async def generate_answer_node(state: StudentState) -> dict:
-
-    #--- GET THE VARS ---#
     grade = state.grade.lower().replace(" ", "")
     subject = state.subject
     query = state.question
@@ -141,7 +128,6 @@ async def generate_answer_node(state: StudentState) -> dict:
         else "No prior conversation."
     )
 
-    #--- LLM CALL ---#
     try:
         chain = GENERATE_ANSWER_PROMPT | llm_client.bind(max_completion_tokens=600) | StrOutputParser()
         answer = await chain.ainvoke({
@@ -178,11 +164,9 @@ def route_after_learning(state: StudentState) -> Literal["casual", "retrieve", "
     if need_retrieval:
         return "retrieve"
 
-    # If academic, but both retrieval and decider are False (e.g., "What is 4*4?")
     if not need_retrieval and not need_decider:
         return "generate"
 
-    # Default fallback safety
     return "generate"
 
 
@@ -192,26 +176,20 @@ def route_after_retrieval(state: StudentState) -> Literal["decider", "generate"]
     if need_decider:
         return "decider"
 
-    # If need_decider is False, skip straight to generating the answer
     return "generate"
 
 
 # Initialize the state-managed workflow graph
 workflow = StateGraph(StudentState)
 
-# Add all of your architectural execution nodes
 workflow.add_node("learning", learning_node)
 workflow.add_node("casual_handler", casual_handler_node)
 workflow.add_node("retrieval", retrieval_node)
 workflow.add_node("decider", decider_node)
 workflow.add_node("generate", generate_answer_node)
 
-# --- Define Your Structural Routing Rules ---
-
-# Rule A: Always start the execution flow directly at your classification hub
 workflow.add_edge(START, "learning")
 
-# Rule B: Run your intent and flag router immediately after the learning classification
 workflow.add_conditional_edges(
     "learning",
     route_after_learning,
@@ -222,7 +200,6 @@ workflow.add_conditional_edges(
     }
 )
 
-# Rule C: Route after database operations based on your document structure needs
 workflow.add_conditional_edges(
     "retrieval",
     route_after_retrieval,
@@ -232,12 +209,8 @@ workflow.add_conditional_edges(
     }
 )
 
-# Rule D: Direct transitions and terminal exit states
-workflow.add_edge("decider", "generate")   # Once structured, send payloads straight to generation
-workflow.add_edge("casual_handler", END)    # Out-of-bounds and chat finishes here
-workflow.add_edge("generate", END)          # Final academic answers exit here
+workflow.add_edge("decider", "generate")
+workflow.add_edge("casual_handler", END)
+workflow.add_edge("generate", END)
 
-# =====================================================================
-# 3. COMPILE THE AGENT
-# =====================================================================
 learning_agent = workflow.compile()
