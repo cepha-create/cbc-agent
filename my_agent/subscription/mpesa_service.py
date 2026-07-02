@@ -216,9 +216,11 @@ async def process_callback(body: dict) -> None:
 
     We match on pending_checkout_id = invoice_id, same as Daraja's CheckoutRequestID.
     """
-    invoice     = body.get("invoice", {})
+    # IntaSend's real webhook payload is flat — no nested "invoice" key.
+    # The nested shape only appears in the STK-push initiation API response.
+    invoice     = body.get("invoice", body)
     invoice_id  = invoice.get("invoice_id")
-    state       = invoice.get("state", "").upper()          # COMPLETE | FAILED | PENDING
+    state       = (invoice.get("state") or "").upper()      # COMPLETE | FAILED | PENDING
     receipt     = invoice.get("mpesa_reference")
     amount_raw  = invoice.get("value")
     phone       = invoice.get("account")
