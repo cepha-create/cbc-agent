@@ -3,6 +3,7 @@ import httpx
 from datetime import datetime, timezone, timedelta
 from my_agent.config import settings
 import my_agent.auth.supabase_client as _sb_module
+from dateutil import parser as dateutil_parser
 
 
 def _db():
@@ -62,7 +63,7 @@ async def check_and_enforce_limit(user_id: str) -> dict:
 
     # Lazy expiry — downgrade to free if paid tier has expired
     if sub["status"] == "paid" and sub.get("expires_at"):
-        expires_at = datetime.fromisoformat(sub["expires_at"].replace("Z", "+00:00"))
+        expires_at = dateutil_parser.isoparse(sub["expires_at"])
         if datetime.now(timezone.utc) > expires_at:
             await _db().table("subscriptions").update({
                 "status": "free",
@@ -145,7 +146,7 @@ async def initiate_stk_push(user_id: str, phone: str) -> dict:
     # Block if user already has an active paid subscription
     sub = await get_or_create_subscription(user_id)
     if sub["status"] == "paid" and sub.get("expires_at"):
-        expires_at = datetime.fromisoformat(sub["expires_at"].replace("Z", "+00:00"))
+        expires_at = dateutil_parser.isoparse(sub["expires_at"])
         if datetime.now(timezone.utc) < expires_at:
             raise ValueError("active_subscription")
 
