@@ -10,7 +10,9 @@ from my_agent.prompts import (
 )
 from groq import RateLimitError
 from fastapi import HTTPException
-from my_agent.utils.tools import retrieve_textbook, get_textbook_img
+from my_agent.utils.tools import retrieve_textbook
+from my_agent.utils.illustration_service import generate_original_illustration
+
 
 
 #--- LEARNING MODE NODES ---#
@@ -90,24 +92,28 @@ async def retrieval_node(state: StudentState) -> dict:
 
 
 async def decider_node(state: StudentState) -> dict:
+    """
+    Generates a fresh, original illustration for the retrieved concept
+    rather than serving the source textbook's scanned page — the scan
+    itself is never displayed to users. See illustration_service.py.
+    """
     raw_documents = getattr(state, "documents", []) or []
+    if not raw_documents:
+        return {"image_payload": None}
 
-    # FIX: previously called get_textbook_img which downloaded the full image
-    # bytes from Supabase Storage (blocking call) and returned base64.
-    # Since the images bucket is public, we only need the img_id — the
-    # frontend constructs the URL directly. No download, no base64, no
-    # event loop blocking.
-    img_data = await get_textbook_img(raw_documents)
-    img_id = img_data.get("img_id") if img_data else None
+    top_doc = raw_documents[0]
+    context_text = top_doc.get("content", "")
+    subject = state.subject
+    grade = state.grade
+
+    img_id = await generate_original_illustration(context_text, subject, grade)
 
     image_payload = {
-        "content": "top_query_image",
+        "content": "generated_illustration",
         "img_id": img_id,
-    }
+    } if img_id else None
 
-    return {
-        "image_payload": image_payload
-    }
+    return {"image_payload": image_payload}
 
 
 async def generate_answer_node(state: StudentState) -> dict:

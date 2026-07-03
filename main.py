@@ -13,6 +13,7 @@ from my_agent.http_client import init_http_client, close_http_client
 from my_agent.auth.router import router as auth_router
 from my_agent.threads.router import router as threads_router
 from my_agent.subscription.router import router as subscription_router
+from my_agent.feedback.router import router as feedback_router
 from my_agent.auth.dependencies import get_active_session
 from my_agent.auth.supabase_client import init_async_client
 from my_agent.limiter import limiter
@@ -150,6 +151,7 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(threads_router)
 app.include_router(subscription_router)
+app.include_router(feedback_router)
 
 
 def get_graph_dependency(request: Request):
