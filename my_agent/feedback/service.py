@@ -62,9 +62,10 @@ async def upload_screenshot_to_storage(
             file_options={"content-type": f"image/{ext}"},
         )
         
-        # Get public URL
-        url_data = supabase_admin.storage.from_("feedback_screenshots").get_public_url(storage_path)
-        return url_data["publicUrl"]
+        # get_public_url() returns the URL string directly in current
+        # supabase-py versions (not a dict like {"publicUrl": ...}).
+        public_url = supabase_admin.storage.from_("feedback_screenshots").get_public_url(storage_path)
+        return public_url
     
     try:
         public_url = await asyncio.to_thread(_upload)
