@@ -36,57 +36,99 @@ class ResetPasswordRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# All supabase.table(...).execute() calls use the SYNC postgrest client.
-# Calling them directly inside async def blocks the event loop for the
-# duration of the HTTP round-trip (~50-200ms each). Every one is wrapped
-# in asyncio.to_thread so the event loop stays free for other requests.
+# FIX: all `sessions` table operations below were previously implemented with
+# the SYNC supabase-py client (`supabase_auth` / `supabase_admin`), wrapped in
+# asyncio.to_thread. That sync client wraps a single shared connection/session
+# object created once at module load, which is not safe for concurrent use
+# across multiple threads. Once /me started being called more frequently
+# (on-mount validation + polling), concurrent requests began colliding on
+# that shared sync client, causing spurious empty results even when the
+# underlying row was correctly `revoked: false` — surfacing as sporadic
+# "Device not authorized or session revoked" 401s on valid sessions.
+#
+# Fix: talk to Supabase's REST endpoint directly via the shared ASYNC httpx
+# client (same pattern already used correctly in auth/dependencies.py's
+# get_active_session), which handles concurrent requests safely.
 # ---------------------------------------------------------------------------
 
-def _revoke_sessions(user_id: str) -> None:
-    """Sync helper — run via asyncio.to_thread."""
-    supabase_admin.table("sessions") \
-        .update({"revoked": True}) \
-        .eq("user_id", user_id) \
-        .eq("revoked", False) \
-        .execute()
+REST_SESSIONS_URL = f"{SUPABASE_URL}/rest/v1/sessions"
 
 
-def _insert_session(user_id: str, device_id: str) -> None:
-    """Sync helper — run via asyncio.to_thread."""
-    supabase_admin.table("sessions").insert(
-        {"user_id": user_id, "device_id": device_id, "revoked": False}
-    ).execute()
+def _admin_headers() -> dict:
+    return {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": "application/json",
+    }
 
 
-def _revoke_device_session(user_id: str, device_id: str) -> None:
-    """Sync helper — run via asyncio.to_thread."""
-    supabase_admin.table("sessions") \
-        .update({"revoked": True}) \
-        .eq("user_id", user_id) \
-        .eq("device_id", device_id) \
-        .execute()
+async def _revoke_sessions(user_id: str) -> None:
+    client = get_http_client()
+    await client.patch(
+        REST_SESSIONS_URL,
+        params={
+            "user_id": f"eq.{user_id}",
+            "revoked": "eq.false",
+        },
+        json={"revoked": True},
+        headers=_admin_headers(),
+    )
 
 
-def _get_active_session_row(user_id: str, device_id: str) -> list:
-    """Sync helper — run via asyncio.to_thread."""
-    res = supabase_auth.table("sessions") \
-        .select("id") \
-        .eq("user_id", user_id) \
-        .eq("device_id", device_id) \
-        .eq("revoked", False) \
-        .execute()
-    return res.data
+async def _insert_session(user_id: str, device_id: str) -> None:
+    client = get_http_client()
+    await client.post(
+        REST_SESSIONS_URL,
+        json={"user_id": user_id, "device_id": device_id, "revoked": False},
+        headers=_admin_headers(),
+    )
 
 
-def _get_me_session_row(user_id: str, device_id: str) -> list:
-    """Sync helper — run via asyncio.to_thread."""
-    res = supabase_auth.table("sessions") \
-        .select("*") \
-        .eq("user_id", user_id) \
-        .eq("device_id", device_id) \
-        .eq("revoked", False) \
-        .execute()
-    return res.data
+async def _revoke_device_session(user_id: str, device_id: str) -> None:
+    client = get_http_client()
+    await client.patch(
+        REST_SESSIONS_URL,
+        params={
+            "user_id": f"eq.{user_id}",
+            "device_id": f"eq.{device_id}",
+        },
+        json={"revoked": True},
+        headers=_admin_headers(),
+    )
+
+
+async def _get_active_session_row(user_id: str, device_id: str) -> list:
+    client = get_http_client()
+    res = await client.get(
+        REST_SESSIONS_URL,
+        params={
+            "user_id": f"eq.{user_id}",
+            "device_id": f"eq.{device_id}",
+            "revoked": "eq.false",
+            "select": "id",
+        },
+        headers=_admin_headers(),
+    )
+    if res.status_code != 200:
+        return []
+    return res.json()
+
+
+async def _get_me_session_row(user_id: str, device_id: str) -> list:
+    client = get_http_client()
+    res = await client.get(
+        REST_SESSIONS_URL,
+        params={
+            "user_id": f"eq.{user_id}",
+            "device_id": f"eq.{device_id}",
+            "revoked": "eq.false",
+            "select": "*",
+        },
+        headers=_admin_headers(),
+    )
+    if res.status_code != 200:
+        return []
+    return res.json()
 
 
 # ---------------------------------------------------------------------------
@@ -108,8 +150,8 @@ async def register(request: Request, data: AuthRequest):
         return {"message": "Registration successful. Please confirm your email before logging in."}
 
     # Single-device-per-user: revoke any existing active session, insert new one
-    await asyncio.to_thread(_revoke_sessions, user_id)
-    await asyncio.to_thread(_insert_session, user_id, data.device_id)
+    await _revoke_sessions(user_id)
+    await _insert_session(user_id, data.device_id)
 
     # FIX #1: was missing await — subscription row was never created on register
     await get_or_create_subscription(user_id)
@@ -143,8 +185,8 @@ async def login(request: Request, data: AuthRequest):
     user_id = auth_res.user.id
 
     # Single-device-per-user: revoke all active sessions, insert new one
-    await asyncio.to_thread(_revoke_sessions, user_id)
-    await asyncio.to_thread(_insert_session, user_id, data.device_id)
+    await _revoke_sessions(user_id)
+    await _insert_session(user_id, data.device_id)
 
     return {
         "access_token": auth_res.session.access_token,
@@ -173,7 +215,7 @@ async def logout(authorization: str = Header(...), x_device_id: str = Header(...
     if not user_data.get("id"):
         raise HTTPException(status_code=401, detail="Invalid token")
 
-    await asyncio.to_thread(_revoke_device_session, user_data["id"], x_device_id)
+    await _revoke_device_session(user_data["id"], x_device_id)
 
     try:
         await client.post(
@@ -211,7 +253,7 @@ async def refresh(data: RefreshRequest):
         raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
 
     # Step 2: verify user_id + device_id is still the active session
-    row = await asyncio.to_thread(_get_active_session_row, user_id, data.device_id)
+    row = await _get_active_session_row(user_id, data.device_id)
     if not row:
         raise HTTPException(status_code=401, detail="Device not authorized or session revoked")
 
@@ -241,7 +283,7 @@ async def me(authorization: str = Header(...), x_device_id: str = Header(...)):
     if not user_data.get("id"):
         raise HTTPException(status_code=401, detail="Invalid token")
 
-    row = await asyncio.to_thread(_get_me_session_row, user_data["id"], x_device_id)
+    row = await _get_me_session_row(user_data["id"], x_device_id)
     if not row:
         raise HTTPException(status_code=401, detail="Device not authorized or session revoked")
 
