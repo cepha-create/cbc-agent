@@ -1,7 +1,7 @@
 from typing import List, Optional, Dict, Any
 from my_agent.utils.db import db
 import random
-
+import traceback
 
 async def retrieve_textbook(query: str, subject: str, grade: str) -> list:
     search_filter = {
@@ -24,7 +24,8 @@ async def retrieve_textbook(query: str, subject: str, grade: str) -> list:
             for doc in docs
         ]
     except Exception as e:
-        print(f"❌ Async Search Error: {e}")
+        print(f"❌ Async Search Error: {type(e).__name__}: {e}")
+        print(f"❌ Full traceback:\n{traceback.format_exc()}")
         return []
 
 

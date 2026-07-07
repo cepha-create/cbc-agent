@@ -19,6 +19,7 @@ class Settings:
     DATABASE_URL: str = os.environ.get("DATABASE_URL", "")
     SUPABASE_URL: str = os.environ.get("SUPABASE_URL", "")
     SUPABASE_KEY: str = os.environ.get("SUPABASE_KEY", "")
+    OPENROUTER_API_KEY: str = os.environ.get("OPENROUTER_API_KEY", "")
 
     # ── Postgres connection pool ────────────────────────────────────────────
     # Conservative default to stay under Neon free-tier connection caps.

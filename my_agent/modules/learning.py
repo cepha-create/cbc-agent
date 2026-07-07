@@ -1,5 +1,6 @@
 from my_agent.utils.llm import llm_client
 from my_agent.utils.state import StudentState
+from langsmith import traceable
 from langchain_core.output_parsers import JsonOutputParser, StrOutputParser
 from langgraph.graph import StateGraph, START, END
 from typing import Literal
@@ -16,6 +17,7 @@ from my_agent.utils.illustration_service import generate_original_illustration
 
 
 #--- LEARNING MODE NODES ---#
+@traceable(name="learning_node")
 async def learning_node(state: StudentState) -> dict:
     """
     Extracts the user's question and subject to classify their intent,
@@ -23,6 +25,8 @@ async def learning_node(state: StudentState) -> dict:
     """
     query = state.question
     subject = state.subject
+    # We reference grade here to normalize it for the state update
+    grade = state.grade 
     history = getattr(state, "history", []) or []
 
     history_str = (
@@ -41,14 +45,19 @@ async def learning_node(state: StudentState) -> dict:
     except RateLimitError:
         raise HTTPException(status_code=429, detail="Service busy, please try again in a moment")
 
+    # Return the existing updates + the normalized fields for the state
     return {
         "intent": result.get("intent"),
         "level": result.get("level"),
         "need_retrieval": result.get("need_retrieval"),
         "need_decider": result.get("need_decider"),
+        "mode":result.get("mode"),
+        # Normalized values are pushed to state here:
+        "subject": subject.lower().strip() if subject else None,
+        "grade": grade.lower().replace(" ", "") if grade else None,
     }
 
-
+@traceable(name="casual_handler_node")
 async def casual_handler_node(state: StudentState) -> dict:
     query = state.question
     subject = state.subject
@@ -80,7 +89,7 @@ async def casual_handler_node(state: StudentState) -> dict:
         ]
     }
 
-
+@traceable(name="retrieval_node")
 async def retrieval_node(state: StudentState) -> dict:
     grade = state.grade.lower().replace(" ", "")
     subject = state.subject.lower()
@@ -90,7 +99,7 @@ async def retrieval_node(state: StudentState) -> dict:
 
     return {"documents": documents_list}
 
-
+@traceable(name="decider_node")
 async def decider_node(state: StudentState) -> dict:
     """
     Generates a fresh, original illustration for the retrieved concept
@@ -115,13 +124,14 @@ async def decider_node(state: StudentState) -> dict:
 
     return {"image_payload": image_payload}
 
-
+@traceable(name="generate_answer_node")
 async def generate_answer_node(state: StudentState) -> dict:
     grade = state.grade.lower().replace(" ", "")
     subject = state.subject
     query = state.question
     level = state.level
     docs = state.documents
+    mode = state.mode.lower()
     history = getattr(state, "history", []) or []
 
     if docs is None:
@@ -142,6 +152,7 @@ async def generate_answer_node(state: StudentState) -> dict:
             "subject": subject,
             "question": query,
             "level": level,
+            "mode":mode,
             "history_str": history_str
         })
     except RateLimitError:

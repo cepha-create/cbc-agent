@@ -1,47 +1,20 @@
-import chromadb
-from pathlib import Path
+import asyncio
+from my_agent.utils.db import db
 
-# 1. SETUP PATHS
-# This identifies the 'backend' folder and then the 'processed data/chroma_db' folder
-BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "data" / "chroma_db"
+async def test():
+    # Test 1: no filter at all
+    docs = await db.vector_store.asimilarity_search(
+        query="what is diffusion", k=3, filter={}
+    )
+    print(f"NO FILTER: {len(docs)} results")
+    for d in docs:
+        print(" metadata:", d.metadata)
 
-print(f"🔍 Accessing database at: {DB_PATH}")
+    # Test 2: with the filter you're actually using
+    docs2 = await db.vector_store.asimilarity_search(
+        query="what is diffusion", k=3,
+        filter={"subject": "science", "grade": "grade8"}
+    )
+    print(f"WITH FILTER: {len(docs2)} results")
 
-try:
-    # 2. INITIALIZE CHROMA
-    client = chromadb.PersistentClient(path=str(DB_PATH))
- 
-    # Get the collection name (must match what you used in ingest.py)
-    collection = client.get_collection(name="study_vault")
- 
-    # 3. FETCH ALL DATA
-    # We include documents (the text) and metadatas (subject/grade/id)
-    data = collection.get(include=['documents', 'metadatas'])
- 
-    num_entries = len(data['ids'])
-    print(f"📊 Found {num_entries} entries in the vault.")
-
-    # 4. WRITE TO TEXT FILE
-    output_file = BASE_DIR / "db_audit.txt"
-    with open(output_file, "w", encoding="utf-8") as f:
-        f.write(f"--- CHROMA DB AUDIT: {num_entries} TOTAL ENTRIES ---\n")
-        f.write(f"Location: {DB_PATH}\n")
-        f.write("="*50 + "\n\n")
- 
-        for i in range(num_entries):
-            doc_id = data['ids'][i]
-            metadata = data['metadatas'][i]
-            content = data['documents'][i]
- 
-            f.write(f"ENTRY #{i+1}\n")
-            f.write(f"🆔 ID: {doc_id}\n")
-            f.write(f"📚 SUBJECT: {metadata.get('subject', 'N/A')} | GRADE: {metadata.get('grade', 'N/A')}\n")
-            f.write(f"📄 FILE: {metadata.get('file_name', 'Unknown')}\n")
-            f.write(f"📝 CONTENT:\n{content}\n")
-            f.write("-" * 50 + "\n\n")
-
-    print(f"✨ SUCCESS! Audit report saved to: {output_file}")
-
-except Exception as e:
-    print(f"❌ ERROR: Could not read database. {e}")
+asyncio.run(test())

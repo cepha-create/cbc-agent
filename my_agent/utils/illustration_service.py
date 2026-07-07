@@ -23,8 +23,8 @@ async def _condense_to_topic_key(context_text: str, subject: str, grade: str) ->
     just enough to describe *what concept* needs illustrating.
     """
     prompt = (
-        f"In 5-8 words, name the single core math/science concept being "
-        f"taught in this {subject} ({grade}) passage. Reply with ONLY the "
+        f"In 5-8 words, name the single core concept being "
+        f"taught in this {subject} ({grade}) content. Reply with ONLY the "
         f"short concept phrase, nothing else.\n\nPassage:\n{context_text[:800]}"
     )
     result = await llm_client.bind(max_completion_tokens=30).ainvoke(prompt)
