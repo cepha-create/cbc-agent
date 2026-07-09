@@ -35,6 +35,10 @@ class ResetPasswordRequest(BaseModel):
     new_password: str
 
 
+class ResendVerificationRequest(BaseModel):
+    email: str
+
+
 # ---------------------------------------------------------------------------
 # FIX: all `sessions` table operations below were previously implemented with
 # the SYNC supabase-py client (`supabase_auth` / `supabase_admin`), wrapped in
@@ -137,23 +141,35 @@ async def _get_me_session_row(user_id: str, device_id: str) -> list:
 @router.post("/register")
 @limiter.limit("3/minute")
 async def register(request: Request, data: AuthRequest):
-    res = await asyncio.to_thread(
-        supabase_auth.auth.sign_up,
-        {"email": data.email, "password": data.password},
-    )
+    try:
+        res = await asyncio.to_thread(
+            supabase_auth.auth.sign_up,
+            {"email": data.email, "password": data.password},
+        )
+    except Exception as e:
+        message = str(e)
+
+        # Supabase signup rate limit
+        if "For security purposes" in message:
+            raise HTTPException(status_code=429, detail=message)
+
+        raise HTTPException(status_code=500, detail="Registration failed")
+
     if not res.user:
         raise HTTPException(status_code=400, detail="Registration failed")
 
     user_id = res.user.id
 
     if res.session is None:
-        return {"message": "Registration successful. Please confirm your email before logging in."}
+        return {
+            "message": "Registration successful. Please confirm your email before logging in."
+        }
 
     # Single-device-per-user: revoke any existing active session, insert new one
     await _revoke_sessions(user_id)
     await _insert_session(user_id, data.device_id)
 
-    # FIX #1: was missing await — subscription row was never created on register
+    # Create free subscription row
     await get_or_create_subscription(user_id)
 
     return {
@@ -179,7 +195,18 @@ async def login(request: Request, data: AuthRequest):
         )
         if auth_res.user is None or auth_res.session is None:
             raise ValueError("No user/session returned")
-    except Exception:
+    except Exception as e:
+        # FIX: previously every login failure — wrong password AND an
+        # unverified email — was collapsed into the same generic
+        # "Invalid email or password" message. Users who hadn't confirmed
+        # their email had no way to know that was the actual problem, and
+        # assumed their password was wrong. Supabase's auth error for this
+        # case includes "email_not_confirmed" / "Email not confirmed" in
+        # its message, so detect that specifically and return a distinct,
+        # actionable error instead.
+        msg = str(e).lower()
+        if "email_not_confirmed" in msg or "email not confirmed" in msg:
+            raise HTTPException(status_code=403, detail="email_not_confirmed")
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
     user_id = auth_res.user.id
@@ -292,6 +319,23 @@ async def me(authorization: str = Header(...), x_device_id: str = Header(...)):
         "email":     user_data["email"],
         "device_id": x_device_id,
     }
+
+
+# ---------------------------------------------------------------------------
+# RESEND VERIFICATION — rate limited: 3 attempts per minute per IP
+# ---------------------------------------------------------------------------
+@router.post("/resend-verification")
+@limiter.limit("3/minute")
+async def resend_verification(request: Request, data: ResendVerificationRequest):
+    client = get_http_client()
+    await client.post(
+        f"{SUPABASE_URL}/auth/v1/resend",
+        json={"type": "signup", "email": data.email},
+        headers={"apikey": SUPABASE_KEY, "Content-Type": "application/json"},
+    )
+    # Always return the same generic message regardless of whether the
+    # email exists/is already confirmed — avoids leaking account existence.
+    return {"message": "If that email needs verification, a new link has been sent."}
 
 
 # ---------------------------------------------------------------------------
