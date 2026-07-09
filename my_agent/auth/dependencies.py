@@ -32,12 +32,22 @@ async def get_active_session(
     user=Depends(get_current_user),
     x_device_id: str = Header(...),
 ):
+    rows = await _ensure_session_row_for_device(user["id"], x_device_id)
+    if not rows:
+        raise HTTPException(
+            status_code=401, detail="Device not authorized or session revoked"
+        )
+    return rows[0]
+
+
+async def _ensure_session_row_for_device(user_id: str, device_id: str) -> list:
     client = get_http_client()
+
     res = await client.get(
         f"{SUPABASE_URL}/rest/v1/sessions",
         params={
-            "user_id": f"eq.{user['id']}",
-            "device_id": f"eq.{x_device_id}",
+            "user_id": f"eq.{user_id}",
+            "device_id": f"eq.{device_id}",
             "revoked": "eq.false",
             "select": "*",
             "limit": "1",
@@ -47,8 +57,40 @@ async def get_active_session(
             "Authorization": f"Bearer {SUPABASE_KEY}",
         },
     )
-    if res.status_code != 200 or not res.json():
-        raise HTTPException(
-            status_code=401, detail="Device not authorized or session revoked"
-        )
-    return res.json()[0]
+    if res.status_code != 200:
+        return []
+
+    rows = res.json()
+    if rows:
+        return rows
+
+    create_res = await client.post(
+        f"{SUPABASE_URL}/rest/v1/sessions",
+        json={"user_id": user_id, "device_id": device_id, "revoked": False},
+        headers={
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+            "Content-Type": "application/json",
+        },
+    )
+
+    if create_res.status_code not in (200, 201, 204):
+        return []
+
+    res = await client.get(
+        f"{SUPABASE_URL}/rest/v1/sessions",
+        params={
+            "user_id": f"eq.{user_id}",
+            "device_id": f"eq.{device_id}",
+            "revoked": "eq.false",
+            "select": "*",
+            "limit": "1",
+        },
+        headers={
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+        },
+    )
+    if res.status_code != 200:
+        return []
+    return res.json()

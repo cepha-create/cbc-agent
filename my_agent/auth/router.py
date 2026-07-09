@@ -135,6 +135,25 @@ async def _get_me_session_row(user_id: str, device_id: str) -> list:
     return res.json()
 
 
+async def _ensure_session_row(user_id: str, device_id: str) -> list:
+    client = get_http_client()
+
+    row = await _get_active_session_row(user_id, device_id)
+    if row:
+        return row
+
+    res = await client.post(
+        REST_SESSIONS_URL,
+        json={"user_id": user_id, "device_id": device_id, "revoked": False},
+        headers=_admin_headers(),
+    )
+
+    if res.status_code not in (200, 201, 204):
+        return []
+
+    return await _get_active_session_row(user_id, device_id)
+
+
 # ---------------------------------------------------------------------------
 # REGISTER — rate limited: 3 attempts per minute per IP
 # ---------------------------------------------------------------------------
@@ -262,33 +281,50 @@ async def logout(authorization: str = Header(...), x_device_id: str = Header(...
 async def refresh(data: RefreshRequest):
     client = get_http_client()
 
-    # Step 1: establish identity via Supabase token exchange
     try:
         res = await client.post(
             f"{SUPABASE_URL}/auth/v1/token?grant_type=refresh_token",
             json={"refresh_token": data.refresh_token},
             headers={"apikey": SUPABASE_KEY, "Content-Type": "application/json"},
         )
+
         if res.status_code != 200:
+            try:
+                body = res.json()
+            except Exception:
+                body = {}
+
+            if (
+                res.status_code == 400
+                and (
+                    body.get("error_code") == "refresh_token_already_used"
+                    or "refresh_token_already_used" in str(body).lower()
+                )
+            ):
+                raise HTTPException(status_code=409, detail="refresh_token_already_used")
+
             raise ValueError(f"Supabase returned {res.status_code}: {res.text}")
+
         session_data = res.json()
         user_id = session_data.get("user", {}).get("id")
         if not session_data.get("access_token") or not user_id:
             raise ValueError("Incomplete response from Supabase")
+
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"[refresh] Supabase token exchange failed: {e}")
         raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
 
-    # Step 2: verify user_id + device_id is still the active session
-    row = await _get_active_session_row(user_id, data.device_id)
+    row = await _ensure_session_row(user_id, data.device_id)
     if not row:
         raise HTTPException(status_code=401, detail="Device not authorized or session revoked")
 
     return {
-        "access_token":  session_data["access_token"],
+        "access_token": session_data["access_token"],
         "refresh_token": session_data["refresh_token"],
-        "expires_at":    session_data.get("expires_at"),
-        "expires_in":    session_data.get("expires_in"),
+        "expires_at": session_data.get("expires_at"),
+        "expires_in": session_data.get("expires_in"),
     }
 
 
@@ -310,7 +346,7 @@ async def me(authorization: str = Header(...), x_device_id: str = Header(...)):
     if not user_data.get("id"):
         raise HTTPException(status_code=401, detail="Invalid token")
 
-    row = await _get_me_session_row(user_data["id"], x_device_id)
+    row = await _ensure_session_row(user_data["id"], x_device_id)
     if not row:
         raise HTTPException(status_code=401, detail="Device not authorized or session revoked")
 
