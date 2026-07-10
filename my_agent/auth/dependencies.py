@@ -43,6 +43,7 @@ async def get_active_session(
 async def _ensure_session_row_for_device(user_id: str, device_id: str) -> list:
     client = get_http_client()
 
+    # Step 1: Check if active session exists
     res = await client.get(
         f"{SUPABASE_URL}/rest/v1/sessions",
         params={
@@ -64,6 +65,28 @@ async def _ensure_session_row_for_device(user_id: str, device_id: str) -> list:
     if rows:
         return rows
 
+    # Step 2: No active session. Check if it was explicitly revoked (not transient).
+    # If a revoked row exists for this device, it means another device logged in
+    # and revoked this one. Don't recover — sync with frontend logout.
+    check_revoked = await client.get(
+        f"{SUPABASE_URL}/rest/v1/sessions",
+        params={
+            "user_id": f"eq.{user_id}",
+            "device_id": f"eq.{device_id}",
+            "revoked": "eq.true",
+            "select": "id",
+            "limit": "1",
+        },
+        headers={
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+        },
+    )
+    if check_revoked.status_code == 200 and check_revoked.json():
+        # Device was explicitly revoked. Return empty to trigger 401.
+        return []
+
+    # Step 3: No active or revoked row. Transient miss — create one.
     create_res = await client.post(
         f"{SUPABASE_URL}/rest/v1/sessions",
         json={"user_id": user_id, "device_id": device_id, "revoked": False},

@@ -316,7 +316,7 @@ async def refresh(data: RefreshRequest):
         print(f"[refresh] Supabase token exchange failed: {e}")
         raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
 
-    row = await _ensure_session_row(user_id, data.device_id)
+    row = await _get_active_session_row(user_id, data.device_id)
     if not row:
         raise HTTPException(status_code=401, detail="Device not authorized or session revoked")
 
@@ -346,7 +346,7 @@ async def me(authorization: str = Header(...), x_device_id: str = Header(...)):
     if not user_data.get("id"):
         raise HTTPException(status_code=401, detail="Invalid token")
 
-    row = await _ensure_session_row(user_data["id"], x_device_id)
+    row = await _get_active_session_row(user_data["id"], x_device_id)
     if not row:
         raise HTTPException(status_code=401, detail="Device not authorized or session revoked")
 
