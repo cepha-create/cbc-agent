@@ -13,6 +13,7 @@ from groq import RateLimitError
 from fastapi import HTTPException
 from my_agent.utils.tools import retrieve_textbook
 from my_agent.utils.illustration_service import generate_original_illustration
+import re
 
 
 
@@ -124,6 +125,16 @@ async def decider_node(state: StudentState) -> dict:
 
     return {"image_payload": image_payload}
 
+def sanitize_for_history(answer: str) -> str:
+    """
+    Strips quiz_json blocks before storing into history, so future turns
+    don't see raw quiz JSON in history_str and pattern-match into
+    generating a quiz again when mode isn't testing.
+    """
+    if "```quiz_json" in answer:
+        return "[Generated a quiz for the student]"
+    return answer
+
 @traceable(name="generate_answer_node")
 async def generate_answer_node(state: StudentState) -> dict:
     grade = state.grade.lower().replace(" ", "")
@@ -165,10 +176,9 @@ async def generate_answer_node(state: StudentState) -> dict:
         "level": level,
         "history": [
             {"role": "user", "text": str(query) if query is not None else ""},
-            {"role": "assistant", "text": answer}
+            {"role": "assistant", "text": sanitize_for_history(answer)}
         ]
     }
-
 
 def route_after_learning(state: StudentState) -> Literal["casual", "retrieve", "generate"]:
     intent = state.intent
