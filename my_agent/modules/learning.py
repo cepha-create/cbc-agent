@@ -71,7 +71,7 @@ async def casual_handler_node(state: StudentState) -> dict:
     )
 
     try:
-        chain = CASUAL_HANDLER_PROMPT | llm_client.bind(max_completion_tokens=250) | StrOutputParser()
+        chain = CASUAL_HANDLER_PROMPT | llm_client.bind(max_completion_tokens=500) | StrOutputParser()
         answer = await chain.ainvoke({
             "question": query,
             "subject": subject,
@@ -156,7 +156,7 @@ async def generate_answer_node(state: StudentState) -> dict:
     )
 
     try:
-        chain = GENERATE_ANSWER_PROMPT | llm_client.bind(max_completion_tokens=600) | StrOutputParser()
+        chain = GENERATE_ANSWER_PROMPT | llm_client.bind(max_completion_tokens=3000) | StrOutputParser()
         answer = await chain.ainvoke({
             "context": context_text,
             "grade": grade,

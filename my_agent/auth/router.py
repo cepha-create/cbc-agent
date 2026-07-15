@@ -10,6 +10,8 @@ from my_agent.auth.supabase_client import (
 from my_agent.subscription.mpesa_service import get_or_create_subscription
 from my_agent.http_client import get_http_client
 from my_agent.limiter import limiter
+import time
+from datetime import datetime
 
 router = APIRouter(prefix="/api/v1/auth")
 
@@ -18,6 +20,7 @@ class AuthRequest(BaseModel):
     email: str
     password: str
     device_id: str
+    referral_code: str | None = None
 
 
 class RefreshRequest(BaseModel):
@@ -179,6 +182,9 @@ async def register(request: Request, data: AuthRequest):
 
     user_id = res.user.id
 
+    if data.referral_code:
+        await _attach_referral(user_id, data.referral_code)
+
     if res.session is None:
         return {
             "message": "Registration successful. Please confirm your email before logging in."
@@ -277,9 +283,15 @@ async def logout(authorization: str = Header(...), x_device_id: str = Header(...
 # ---------------------------------------------------------------------------
 # REFRESH — identity-first: Supabase exchange → then session check
 # ---------------------------------------------------------------------------
+
+
 @router.post("/refresh")
 async def refresh(data: RefreshRequest):
     client = get_http_client()
+
+    token_tail = data.refresh_token[-8:] if data.refresh_token else "MISSING"
+    start = time.monotonic()
+    print(f"[REFRESH] START token=...{token_tail} device={data.device_id} time={datetime.utcnow().isoformat()}")
 
     try:
         res = await client.post(
@@ -288,11 +300,16 @@ async def refresh(data: RefreshRequest):
             headers={"apikey": SUPABASE_KEY, "Content-Type": "application/json"},
         )
 
+        elapsed = time.monotonic() - start
+        print(f"[REFRESH] Supabase responded status={res.status_code} elapsed={elapsed:.2f}s token=...{token_tail}")
+
         if res.status_code != 200:
             try:
                 body = res.json()
             except Exception:
                 body = {}
+
+            print(f"[REFRESH] FAILURE body={body} token=...{token_tail} device={data.device_id}")
 
             if (
                 res.status_code == 400
@@ -301,6 +318,7 @@ async def refresh(data: RefreshRequest):
                     or "refresh_token_already_used" in str(body).lower()
                 )
             ):
+                print(f"[REFRESH] REJECTED as already-used token=...{token_tail} device={data.device_id}")
                 raise HTTPException(status_code=409, detail="refresh_token_already_used")
 
             raise ValueError(f"Supabase returned {res.status_code}: {res.text}")
@@ -310,14 +328,18 @@ async def refresh(data: RefreshRequest):
         if not session_data.get("access_token") or not user_id:
             raise ValueError("Incomplete response from Supabase")
 
+        new_token_tail = session_data.get("refresh_token", "")[-8:]
+        print(f"[REFRESH] SUCCESS old_token=...{token_tail} new_token=...{new_token_tail} user={user_id} device={data.device_id}")
+
     except HTTPException:
         raise
     except Exception as e:
-        print(f"[refresh] Supabase token exchange failed: {e}")
+        print(f"[REFRESH] EXCEPTION token=...{token_tail} device={data.device_id} error={e}")
         raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
 
     row = await _get_active_session_row(user_id, data.device_id)
     if not row:
+        print(f"[REFRESH] NO SESSION ROW user={user_id} device={data.device_id}")
         raise HTTPException(status_code=401, detail="Device not authorized or session revoked")
 
     return {
@@ -407,3 +429,28 @@ async def reset_password(data: ResetPasswordRequest):
     if res.status_code != 200:
         raise HTTPException(status_code=400, detail="Invalid or expired reset token")
     return {"message": "Password updated successfully"}
+
+async def _attach_referral(user_id: str, referral_code: str) -> None:
+    client = get_http_client()
+    res = await client.get(
+        f"{SUPABASE_URL}/rest/v1/referrers",
+        params={
+            "referral_code": f"eq.{referral_code}",
+            "active": "eq.true",
+            "select": "id",
+        },
+        headers=_admin_headers(),
+    )
+    rows = res.json() if res.status_code == 200 else []
+    if not rows:
+        return  # invalid/inactive code — silently ignore, never block signup
+
+    referrer_id = rows[0]["id"]
+    try:
+        await client.post(
+            f"{SUPABASE_URL}/rest/v1/referrals",
+            json={"user_id": user_id, "referrer_id": referrer_id},
+            headers=_admin_headers(),
+        )
+    except Exception:
+        pass  # best-effort — never fail registration over this
