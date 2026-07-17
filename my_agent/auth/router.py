@@ -158,6 +158,30 @@ async def _ensure_session_row(user_id: str, device_id: str) -> list:
 
 
 # ---------------------------------------------------------------------------
+# NEW: used by refresh() to check session validity BEFORE the Supabase token
+# exchange happens. We don't have user_id yet at that point (it previously
+# only came from Supabase's response), so this looks up the active session
+# row by device_id alone. Under the single-device-per-user model, a device
+# should have at most one active (revoked=false) row at any time, so this is
+# a safe lookup key on its own — no user_id needed yet.
+# ---------------------------------------------------------------------------
+async def _get_active_session_by_device(device_id: str) -> list:
+    client = get_http_client()
+    res = await client.get(
+        REST_SESSIONS_URL,
+        params={
+            "device_id": f"eq.{device_id}",
+            "revoked": "eq.false",
+            "select": "id,user_id",
+        },
+        headers=_admin_headers(),
+    )
+    if res.status_code != 200:
+        return []
+    return res.json()
+
+
+# ---------------------------------------------------------------------------
 # REGISTER — rate limited: 3 attempts per minute per IP
 # ---------------------------------------------------------------------------
 @router.post("/register")
@@ -281,7 +305,23 @@ async def logout(authorization: str = Header(...), x_device_id: str = Header(...
 
 
 # ---------------------------------------------------------------------------
-# REFRESH — identity-first: Supabase exchange → then session check
+# REFRESH — session-first: session-row check → then Supabase exchange
+#
+# CHANGED (Option A fix for the refresh_token_already_used stranding bug):
+# Previously this called Supabase's token exchange FIRST, then checked the
+# session row SECOND. That meant a legitimately-active device could have its
+# refresh token successfully rotated by Supabase, then get rejected by the
+# session-row check afterward — and since the response was a 401, the new
+# token pair was never sent back to the frontend. The frontend kept the OLD
+# (now Supabase-dead) refresh token in localStorage, and the next refresh
+# attempt with that same dead token correctly got "refresh_token_already_used"
+# from Supabase — with no frontend race or duplicate request involved at all.
+#
+# Fix: check the session row BEFORE touching Supabase. If the device isn't
+# authorized, reject immediately — Supabase's token is never consumed, so
+# nothing can be stranded. After a successful Supabase exchange, we also
+# cross-check that the row's user_id matches the user_id Supabase returned,
+# as an integrity safety net (should always match under normal operation).
 # ---------------------------------------------------------------------------
 
 
@@ -293,6 +333,15 @@ async def refresh(data: RefreshRequest):
     start = time.monotonic()
     print(f"[REFRESH] START token=...{token_tail} device={data.device_id} time={datetime.utcnow().isoformat()}")
 
+    # Step 1: session-row check FIRST, before Supabase is ever touched.
+    session_rows = await _get_active_session_by_device(data.device_id)
+    if not session_rows:
+        print(f"[REFRESH] REJECTED pre-exchange, no active session row device={data.device_id}")
+        raise HTTPException(status_code=401, detail="Device not authorized or session revoked")
+
+    expected_user_id = session_rows[0]["user_id"]
+
+    # Step 2: only now exchange the refresh token with Supabase.
     try:
         res = await client.post(
             f"{SUPABASE_URL}/auth/v1/token?grant_type=refresh_token",
@@ -337,9 +386,12 @@ async def refresh(data: RefreshRequest):
         print(f"[REFRESH] EXCEPTION token=...{token_tail} device={data.device_id} error={e}")
         raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
 
-    row = await _get_active_session_row(user_id, data.device_id)
-    if not row:
-        print(f"[REFRESH] NO SESSION ROW user={user_id} device={data.device_id}")
+    # Step 3: integrity check — the user Supabase just authenticated should
+    # match the user_id on the session row we validated in Step 1. A mismatch
+    # would mean the device_id's active session belongs to someone else,
+    # which should never happen under normal operation but is worth guarding.
+    if user_id != expected_user_id:
+        print(f"[REFRESH] USER MISMATCH expected={expected_user_id} got={user_id} device={data.device_id}")
         raise HTTPException(status_code=401, detail="Device not authorized or session revoked")
 
     return {
@@ -432,10 +484,11 @@ async def reset_password(data: ResetPasswordRequest):
 
 async def _attach_referral(user_id: str, referral_code: str) -> None:
     client = get_http_client()
+    normalized_code = referral_code.strip().upper()
     res = await client.get(
         f"{SUPABASE_URL}/rest/v1/referrers",
         params={
-            "referral_code": f"eq.{referral_code}",
+            "referral_code": f"eq.{normalized_code}",
             "active": "eq.true",
             "select": "id",
         },
@@ -443,7 +496,7 @@ async def _attach_referral(user_id: str, referral_code: str) -> None:
     )
     rows = res.json() if res.status_code == 200 else []
     if not rows:
-        return  # invalid/inactive code — silently ignore, never block signup
+        return
 
     referrer_id = rows[0]["id"]
     try:
@@ -453,4 +506,4 @@ async def _attach_referral(user_id: str, referral_code: str) -> None:
             headers=_admin_headers(),
         )
     except Exception:
-        pass  # best-effort — never fail registration over this
+        pass
